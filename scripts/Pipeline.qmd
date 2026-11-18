@@ -229,7 +229,7 @@ CSV.write(data_dir*focal*"_gene_table.csv",gene_table)
 ### Finding significant edges
 
 ```{julia}
-#BY correct p-values
+#BH corrected p-values
 using MultipleTesting, Statistics, Distributions
 ## Changed from running simulations (cool, but requires assumptions about the strength of correlated evolution) to simply looking at residuals. This works better, imo, since it's fairly solid grounding for how much more/less each interaction shows signal compared to mean noise. E.g. significance is not the significance of correlations, but signal exceeding expected correlations given average correlations for each gene.
 
@@ -238,14 +238,18 @@ id_j = indexin(ERC.j,gene_table.gene)
 mean_ferc = mean(filter(isfinite,ERC.fERC))
 
 
-#Just use residuals from additive expectation! duh!
+#Just use residuals from additive expectation! duh! 
 fNull = gene_table.mean_fERC[id_i] .+ gene_table.mean_fERC[id_j] .- mean_ferc
-cor_fERC = ERC.fERC .- mean_ferc
+cor_fERC = ERC.fERC .- fNull
 #We can change these to z-scores and even get out significance testing!
 z_ERC = (cor_fERC .- mean(cor_fERC)) ./ std(cor_fERC)
-p_vals = 2 .*(1 .- cdf.(Normal(0,1),abs.(z_ERC)))  #I'm assuming they are normally distributed here - check if true!
+p_vals = 2 .*(1 .- cdf.(Normal(),abs.(z_ERC)))  #I'm assuming they are normally distributed here - check if true!
 p_vals_adj = adjust(p_vals,BenjaminiHochberg())
 
+ERC.rfERC = cor_fERC
+ERC.rpvals_adj = p_vals_adj
+
+sig_ERC = ERC[findall(p_vals_adj.<0.05),:]
 CSV.write(data_dir*focal*"_sig_ints.csv",sig_ERC)
 ```
 
@@ -311,34 +315,36 @@ ax1 = Axis(fig1[1,1],
     xgridvisible=false,
     ygridvisible=false)
 
-hist!(ax1,ERC_sims.fERC,bins=100,
+#hist!(ax1,ERC_sims.fERC,bins=100,
        label="Positive Simulations",normalization=:pdf,
        strokecolor=:purple,color=(:purple,0.5))
 
-hist!(ax1,ERC_null.fERC,bins=100,
+#hist!(ax1,ERC_null.fERC,bins=100,
        label="Null Expectation",normalization=:pdf,
        strokecolor=:orange,color=(:orange,0.5))
 
 hist!(ax1,ERC.fERC[isfinite.(ERC.fERC)],bins=200,
-    label="Real Data",normalization=:pdf,
-       strokecolor=:blue,color=(:blue,0.5))
-vlines!(ax1,quantile(ERC_null.fERC,[0.95]),color=:orange)
-vlines!(ax1,quantile(ERC_sims.fERC,[0.95]),color=:purple)
+    label="fERC",normalization=:pdf,
+    strokecolor=:blue,color=(:blue,0.5))
+
+hist!(ax1,ERC.rfERC[isfinite.(ERC.rfERC)],bins=200,
+    label="rfERC",normalization=:pdf,
+       strokecolor=:orange,color=(:orange,0.5))
+#vlines!(ax1,quantile(ERC_null.fERC,[0.95]),color=:orange)
+#vlines!(ax1,quantile(ERC_sims.fERC,[0.95]),color=:purple)
 
 xlims!(ax1,(-5,15))
 
 
 axislegend(ax1,merge=true,unique=true)
 
-ax2, hm = hexbin(fig1[1,2],ERC.n_edges[isfinite.(ERC.fERC)],ERC.fERC[isfinite.(ERC.fERC)],
+ax2 = Axis(fig1[1,2],xgridvisible=false,ygridvisible=false,ylabel="fERC",xlabel="Shared Edges")
+
+hm1 = hexbin!(ax2,ERC.n_edges[isfinite.(ERC.fERC)],ERC.fERC[isfinite.(ERC.fERC)],
     colormap=[Makie.to_color(:transparent);Makie.to_colormap(:viridis)],
-    axis= (; xgridvisible=false,ygridvisible=false,
-             ylabel="fERC",xlabel="Shared Edges"),
     colorscale=Makie.pseudolog10,
     bins=(50,50),
     threshold=2)
-
-
 lm_b = lm(@formula(fERC~n_edges),ERC[isfinite.(ERC.fERC),[:fERC,:n_edges]])
 xs = range(extrema(ERC.n_edges[isfinite.(ERC.fERC)])...,length=200)
 ys = predict(lm_b,DataFrame(n_edges=collect(xs)))
@@ -346,7 +352,24 @@ lines!(ax2,xs,ys,linewidth=6,color=:white)
 lines!(ax2,xs,ys,linewidth=3,color=:black)
 
 
+
+ax3 = Axis(fig1[1,3],xgridvisible=false,ygridvisible=false,ylabel="rfERC",xlabel="Shared Edges")
+
+hm2 = hexbin!(ax3,ERC.n_edges,ERC.rfERC,
+    colormap=[Makie.to_color(:transparent);Makie.to_colormap(:viridis)],
+    colorscale=Makie.pseudolog10,
+    bins=(50,50),
+    threshold=2)
+lm_b = lm(@formula(rfERC~n_edges),ERC)
+xs = range(extrema(ERC.n_edges[isfinite.(ERC.fERC)])...,length=200)
+ys = predict(lm_b,DataFrame(n_edges=collect(xs)))
+lines!(ax3,xs,ys,linewidth=6,color=:white)
+lines!(ax3,xs,ys,linewidth=3,color=:black)
+
+
 Colorbar(fig1[1,2][1,2],hm,ticks=[10,100,1000,10000,100000,1000000])
+
+Colorbar(fig1[1,3][1,2],hm,ticks=[10,100,1000,10000,100000,1000000])
 
 ax3 = Axis(fig1[2,1],yticks=([0.25,0.5],["",""]),xlabel="fERC",ylabel="Pair on _ chromosomes")
 
@@ -361,9 +384,9 @@ annotation!(ax3,[(1,1/4),(1,1/2)],text=["Same","Different"],
     textcolor=:white,
     fontsize=20)
 
-sub_ERC = findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.fERC))
+sub_ERC = findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.rfERC))
 
-ax4,hm = hexbin(fig1[2,2],ERC.dist[sub_ERC],ERC.fERC[sub_ERC],
+ax4,hm = hexbin(fig1[2,2],ERC.dist[sub_ERC],ERC.rfERC[sub_ERC],
            colorscale=Makie.pseudolog10,
            bins=(50,50),
            axis=(; xlabel="Pair Distance (bp)",

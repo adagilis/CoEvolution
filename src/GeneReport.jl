@@ -102,13 +102,13 @@ function get_precomputed_stats(gene)
     )
 end
 
-# Memoized: Pure DataFrame computation 
+# Memoized: Pure DataFrame computation: might be too much memory burden, sadly
 @memoize function get_interactions(gene)
     return disk_cache("interactions", gene) do
         dros_table = db_table(con, "D_melanogaster")
         ERC_table = @eval @chain $dros_table begin
             @filter(i == $gene || j == $gene)
-            @select(i, j, r, fERC, pval,rfERC,rpval)
+            @select(i, j, r, fERC, pval,rfERC,rpval_adj)
             @collect
         end
         swaps = findall(ERC_table.j .== gene)
@@ -119,15 +119,15 @@ end
     end
 end
 
-# Memoized: Heavy DuckDB queries and vector transformations ONLY, cached for later searches
-@memoize function get_plot_data(gene)
+#Heavy DuckDB queries and vector transformations ONLY, cached for later searches
+function get_plot_data(gene)
     return disk_cache("plot_data", gene) do
         chr_order = ["2L", "2R", "3L", "3R", "4", "X", "Y", "mitochondrion_genome"]
         chr_lengths = [23312347, 25254477, 28012551, 32067996, 1271129, 23107330, 3666928]
         dros_table = db_table(con, "D_melanogaster")
         ERC_data = @eval @chain $dros_table begin
             @filter(i == $gene || j == $gene)
-            @select(i, j, fERC, same_chr, dist, chr_i, chr_j, pos_i_1, pos_i_2, pos_j_1, pos_j_2, pval, null)
+            @select(i, j, fERC, same_chr, dist, chr_i, chr_j, pos_i_1, pos_i_2, pos_j_1, pos_j_2, rfERC)
             @collect
         end
 
@@ -147,15 +147,13 @@ end
         pos = (pos1 .+ pos2) ./ 2
         pos_converted = chr_order_pos(pos, chrs, chr_order, chr_lengths)
         mean_fERC = [gene_table.mean_fERC[findfirst(gene_table.gene .== x)] for x in partners]
-        ratio = ERC_data.fERC .- mean_fERC
 
         return (
             ERC_data = ERC_data,
             partners = partners,
             partner_names = partner_names,
             pos_converted = pos_converted,
-            mean_fERC = mean_fERC,
-            ratio = ratio
+            mean_fERC = mean_fERC
         )
     end
 end
@@ -180,7 +178,7 @@ function makie_plot(gene)
     vlines!(ax1, quantile(ERC_total, [0.5]), color=:blue)
 
     ax2 = Axis(fig[1, 2], xlabel=L"\overline{fERC}", ylabel=L"fERC_{gene}", xgridvisible=false, ygridvisible=false)
-    sc2 = scatter!(ax2, data.mean_fERC, data.ERC_data.fERC, color=data.ratio, markersize=3, colormap=:vik,
+    sc2 = scatter!(ax2, data.mean_fERC, data.ERC_data.fERC, color=data.ERC_data.rfERC, markersize=3, colormap=:vik,
                    inspector_label=(self, index, position) -> "Gene_ID: " * data.partners[index] * "\n Name: " * data.partner_names[index])
     lines!(ax2, range(-2, 6), range(-2, 6), linestyle=:dash, color=:black)
     xlims!(ax2, [-2, 5])
@@ -249,7 +247,7 @@ function interactions_view(gene)
                 DOM.td(string(x.fERC), style="padding: 8px; border: 1px solid #ddd;"),
                 DOM.td(string(x.pval), style="padding: 8px; border: 1px solid #ddd;"),
                 DOM.td(string(x.rfERC), style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.rpval), style="padding: 8px; border: 1px solid #ddd;")
+                DOM.td(string(x.rpval_adj), style="padding: 8px; border: 1px solid #ddd;")
             ) for x in eachrow(interactions)
         ]
 
