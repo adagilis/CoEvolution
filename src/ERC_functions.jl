@@ -22,51 +22,84 @@ Similarly, I don't perform the z-transform as done in both prior approaches beca
 
 In short - there's definitely more to develop this approach, but we're sticking to published methods here for simplicity.
 """
-function calculate_ERC(id1,id2,tree1,tree2,species_tree::RootedTree;cutoff=5,min_shared=3,min_edges=4)
-    template = deepcopy(species_tree)
-    gene1 = deepcopy(tree1)
-    gene2 = deepcopy(tree2)
-    tips_both=tip_overlap(gene1,gene2)
-    shared_tips = length(tips_both)
-    if(length(tips_both) >= min_shared)
-        keeptips!(template,tips_both)
-        keeptips!(gene1,tips_both)
-        keeptips!(gene2,tips_both)        
-        scale_rates = breakdown_tree(template)
-        rename!(scale_rates,:bl => :bl_sp)
-        branches_1 = breakdown_tree(gene1)
-        branches_1 = branches_1[findall(branches_1.bl .> 0),:]
-        rename!(branches_1,:bl => :bl_1)
-        branches_2 = breakdown_tree(gene2)
-        branches_2 = branches_2[findall(branches_2.bl .> 0),:]
-        rename!(branches_2,:bl => :bl_2)
-        all_branches = innerjoin(innerjoin(scale_rates,branches_1,on=:node),branches_2,on=:node)
-        dropmissing!(all_branches)
-        rates_1 = all_branches[:,"bl_1"] ./ all_branches[:,"bl_sp"] 
-        rates_2 = all_branches[:,"bl_2"] ./ all_branches[:,"bl_sp"]
-        kept_edges = intersect(findall(<(cutoff),rates_1),findall(<(cutoff),rates_2))
-        if(length(kept_edges)>min_edges)
-            corTest = CorrelationTest(rates_1[kept_edges],rates_2[kept_edges])
-            r = corTest.r
-            fERC = fisher_trans(r,length(kept_edges))
-            pval = pvalue(corTest)
-        else 
-            #Too few edges with values below cutoff
-            r = missing
-            fERC = missing
-            pval = missing
-        end
+
+#Moved erc calculations to a new function called by either all clades or subclade options
+function erc_loop(rates_1, rates_2, cutoff, min_edges)
+    kept_edges = intersect(findall(<(cutoff), rates_1), findall(<(cutoff), rates_2))
+    if length(kept_edges) > min_edges
+        corTest = CorrelationTest(rates_1[kept_edges], rates_2[kept_edges])
+        r = corTest.r
+        fERC = fisher_trans(r, length(kept_edges))
+        pval = pvalue(corTest)
     else
-        #No tip overlap
+        # Too few edges with values below cutoff
         r = missing
         fERC = missing
         pval = missing
-        kept_edges = []
     end
-    return(Dict(:i => id1,:j => id2,:n_edges=>length(kept_edges),:r => r,:fERC => fERC,:pval => pval,:shared_tips => shared_tips))
+    return (n_edges = length(kept_edges), r = r, fERC = fERC, pval = pval)
 end
 
+#Added a positional argument
+function calculate_ERC(id1, id2, tree1, tree2, species_tree::RootedTree; cutoff=5, min_shared=3, min_edges=4, subclades=nothing)
+    template = deepcopy(species_tree)
+    gene1 = deepcopy(tree1)
+    gene2 = deepcopy(tree2)
+    tips_both = tip_overlap(gene1, gene2)
+    shared_tips = length(tips_both)
+    #Makes an empty df
+    ERC_statistics = DataFrame(i=Any[], j=Any[], sample=Any[], n_edges=Any[], r=Any[], fERC=Any[], pval=Any[], shared_tips=Any[])
+    #Keeps the df empty and quits
+    if length(tips_both) < min_shared
+        push!(ERC_statistics, (id1, id2, "all_shared", 0, missing, missing, missing, length(tips_both)))
+        return ERC_statistics
+    end
 
+    #Otherwise runs through the orignial if-else
+    keeptips!(template, tips_both)
+    keeptips!(gene1, tips_both)
+    keeptips!(gene2, tips_both)
+    scale_rates = breakdown_tree(template)
+    rename!(scale_rates, :bl => :bl_sp)
+    branches_1 = breakdown_tree(gene1)
+    branches_1 = branches_1[findall(branches_1.bl .> 0), :]
+    rename!(branches_1, :bl => :bl_1)
+    branches_2 = breakdown_tree(gene2)
+    branches_2 = branches_2[findall(branches_2.bl .> 0), :]
+    rename!(branches_2, :bl => :bl_2)
+    all_branches = innerjoin(innerjoin(scale_rates, branches_1, on=:node), branches_2, on=:node)
+    dropmissing!(all_branches)
+    rates_1 = all_branches[:, "bl_1"] ./ all_branches[:, "bl_sp"]
+    rates_2 = all_branches[:, "bl_2"] ./ all_branches[:, "bl_sp"]
+
+    #Calls the erc_loop function always and stores output in df
+    erc_stats = erc_loop(rates_1, rates_2, cutoff, min_edges)
+    push!(ERC_statistics, (id1, id2, "all_shared", erc_stats.n_edges, erc_stats.r, erc_stats.fERC, erc_stats.pval, length(tips_both)))
+
+    #Calls the erc_loop for each subclade if provided. Accepts any number of comma separated vectors as subclades. 
+    if subclades !== nothing
+        for (i, c) in enumerate(subclades)
+            #Numbers subclades by order given. Drawing subclade names from the argument would be better but I cannot figure out how.
+            subclade_name, tips = ("clade$i", collect(c))
+            #Within subclade tips_both for each pair of gene trees
+            subclade_tips = intersect(tips, tips_both)
+            #Using the same min_shared argument for now even though the sample size halves or worse. 
+            if length(subclade_tips) >= min_shared
+                #Subsets branches to just those included in the subclade
+                keep = findall(n -> issubset(strip.(split(n, ",")), subclade_tips), all_branches.node)
+                #Loops through subset branches... 
+                erc_stats = erc_loop(rates_1[keep], rates_2[keep], cutoff, min_edges)
+            #Keeps the subclade rows empty and quits.
+            else
+                erc_stats = (n_edges = 0, r = missing, fERC = missing, pval = missing)
+            end
+            #Adds however many subclade rows to the output df
+            push!(ERC_statistics, (id1, id2, subclade_name, erc_stats.n_edges, erc_stats.r, erc_stats.fERC, erc_stats.pval, length(subclade_tips)))
+        end
+    end
+    #Outputs df. This breaks other functions expecting a dict. 
+    return ERC_statistics
+end
 
 """
     runERC_files(trees,species_tree) → DataFrame{[i,j,branches,cor,p-value]}
