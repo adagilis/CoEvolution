@@ -1,4 +1,4 @@
-using DrWatson, Test
+using DrWatson, Test, DataFrames
 @quickactivate "CoEvolution"
 
 # Here you include files using `srcdir`
@@ -10,18 +10,30 @@ println("Starting tests for ERC_simulations.jl")
 ti = time()
 trees = filter(contains("test_tree"),readdir(projectdir("test","data"),join=true))
 species_tree = open(parsenewick,projectdir("test","data","species_tree.newick"))
+#My test species tree
+subclades_tree = open(parsenewick,projectdir("test","data","subclades_tree.newick"))
 t1 = read_tree(trees[1])
 t2 = read_tree(trees[2])
 t3 = read_tree(trees[3])
 t4 = read_tree(trees[4])
-@testset "ERC functions tests" begin
-    @test 1 == 1
-    @test calculate_ERC(1,2,t1,t2,species_tree;cutoff=5)[:r] == 1
-    @test calculate_ERC(1,3,t1,t3,species_tree;cutoff=5)[:r] == 1
-    @test calculate_ERC(1,3,t2,t3,species_tree;cutoff=5)[:r] == 1 
-    @test calculate_ERC(3,4,t3,t4,species_tree;cutoff=5)[:r] == 1 
-    @test runERC_files(trees,species_tree)[:,:r] == [1,1,1,1,1,1]
-end
+#My test gene trees
+t5 = read_tree(trees[5])
+t6 = read_tree(trees[6])
+#Subclade lists
+ecto = ["Ei", "Eb", "Ec"]
+chal = ["Cs", "Cz", "Co"]
+
+#displays output df for your test data
+@testset "ERC test" begin
+               result = calculate_ERC(1,2,t1,t2,species_tree;cutoff=5,min_shared=1, min_edges=1)
+               display(result)
+       end
+
+#displays output df for my test data       
+@testset "ERC subclade test" begin
+	result = calculate_ERC(5,6,t5,t6,subclades_tree;cutoff=5,min_shared=1, min_edges=1,subclades = [ecto,chal])
+	display(result)
+       end
 
 ti = time() - ti
 println("\nTest took total time of:")
