@@ -426,3 +426,5 @@ melanogaster_network.svg
 *.faa
 *.dmnd
 *.blastp.tsv
+
+.vdoc*
