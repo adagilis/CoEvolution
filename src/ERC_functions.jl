@@ -53,47 +53,129 @@ function calculate_ERC(tree1::RootedTree,tree2::RootedTree,species_tree::RootedT
 
     gene1 = deepcopy(tree1)
     gene2 = deepcopy(tree2)
-    tips_both=tip_overlap(gene1,gene2)
-    shared_tips = length(tips_both)
-    if(length(tips_both) >= min_shared)
-        keeptips!(template,tips_both)
-        keeptips!(gene1,tips_both)
-        keeptips!(gene2,tips_both)        
-        scale_rates = breakdown_tree(template)
-        rename!(scale_rates,:bl => :bl_sp)
-        branches_1 = breakdown_tree(gene1)
-        branches_1 = branches_1[findall(branches_1.bl .> 0),:]
-        rename!(branches_1,:bl => :bl_1)
-        branches_2 = breakdown_tree(gene2)
-        branches_2 = branches_2[findall(branches_2.bl .> 0),:]
-        rename!(branches_2,:bl => :bl_2)
-        all_branches = innerjoin(innerjoin(scale_rates,branches_1,on=:node),branches_2,on=:node)
-        dropmissing!(all_branches)
-        rates_1 = all_branches[:,"bl_1"] ./ all_branches[:,"bl_sp"] 
-        rates_2 = all_branches[:,"bl_2"] ./ all_branches[:,"bl_sp"]
-        kept_edges = intersect(findall(<(cutoff),rates_1),findall(<(cutoff),rates_2))
-        if(length(kept_edges)>min_edges)
-            corTest = CorrelationTest(rates_1[kept_edges],rates_2[kept_edges])
-            r = corTest.r
-            fERC = fisher_trans(r,length(kept_edges))
-            pval = pvalue(corTest)
-        else 
-            #Too few edges with values below cutoff
-            r = missing
-            fERC = missing
-            pval = missing
-        end
-    else
-        #No tip overlap
+    template = deepcopy(species_tree)
+    keeptips!(species_tree,tips_both)
+    keeptips!(tree1,tips_both)
+    keeptips!(tree2,tips_both)        
+    scale_rates = breakdown_tree(template)
+    rename!(scale_rates,:bl => :bl_sp)
+    branches_1 = breakdown_tree(gene1)
+    branches_1 = branches_1[findall(branches_1.bl .> 0),:]
+    rename!(branches_1,:bl => :bl_1)
+    branches_2 = breakdown_tree(gene2)
+    branches_2 = branches_2[findall(branches_2.bl .> 0),:]
+    rename!(branches_2,:bl => :bl_2)
+    all_branches = innerjoin(innerjoin(scale_rates,branches_1,on=:node),branches_2,on=:node)
+    dropmissing!(all_branches)
+    rates_1 = all_branches[:,"bl_1"] ./ all_branches[:,"bl_sp"] 
+    rates_2 = all_branches[:,"bl_2"] ./ all_branches[:,"bl_sp"]
+
+    kept_edges = intersect(findall(<(cutoff),rates_1),findall(<(cutoff),rates_2))
+    if(length(kept_edges)>min_edges)
+        corTest = CorrelationTest(rates_1[kept_edges],rates_2[kept_edges])
+        r = corTest.r
+        fERC = fisher_trans(r,length(kept_edges))
+        pval = pvalue(corTest)
+    else 
+        #Too few edges with values below cutoff
         r = missing
         fERC = missing
         pval = missing
-        kept_edges = []
     end
-    return(Dict(:i => id1,:j => id2,:n_edges=>length(kept_edges),:r => r,:fERC => fERC,:pval => pval,:shared_tips => shared_tips))
+
+    return((subclade="all",n_edges=length(kept_edges),r = r,fERC = fERC,pval = pval,shared_tips = shared_tips))
+end
+
+function calculate_ERC_bittree(
+    tree1::BitTree,
+    tree2::BitTree,
+    species_tree::BitTree,
+    ws::ERCWorkspace = ERCWorkspace();
+    cutoff::Real = 5,
+    min_shared::Int = 3,
+    min_edges::Int = 4,
+    clade_label::String = "all"
+)
+    # Replaces tip_overlap(tree1, tree2) + length(tips_both)
+    shared_mask = tree1.mask & tree2.mask & species_tree.mask
+    shared_tips = count_ones(shared_mask)
+
+    if shared_tips < min_shared
+        return (
+            subclade = clade_label,
+            n_edges = 0,
+            r = missing,
+            fERC = missing,
+            pval = missing,
+            shared_tips = shared_tips
+        )
+    end
+
+    # adds the induced tree branch lengths to the workspace.
+    project_rates!(ws.sp_rates, species_tree, shared_mask)
+    project_rates!(ws.g1_rates, tree1, shared_mask)
+    project_rates!(ws.g2_rates, tree2, shared_mask)
+
+    # Initialize vectors based on largest potential size
+    rates1 = Vector{Float64}()   
+    rates2 = Vector{Float64}()
+    max_size = minimum([length(ws.sp_rates),length(ws.g1_rates),length(ws.g2_rates)])
+
+    sizehint!(rates1,max_size)
+    sizehint!(rates2,max_size)
+
+    for (clade_mask, bl_sp) in ws.sp_rates
+        bl_sp <= 0.0 && continue  # guard against zero-length species branches
+        branch_1 = get(ws.g1_rates, clade_mask, NaN)
+        if !isnan(branch_1)
+            branch_2 = get(ws.g2_rates, clade_mask, NaN)
+            if !isnan(branch_2)
+                rate1 = branch_1 / bl_sp
+                rate2 = branch_2 / bl_sp
+                if rate1 < cutoff && rate2 < cutoff
+                    push!(rates1,rate1)
+                    push!(rates2,rate2)
+                end
+            end
+        end
+    end
+    n_edges = length(rates2)
+
+    if n_edges > min_edges
+        r = cor(rates1,rates2)
+        fERC = fisher_trans(r, n_edges)
+        if abs(r) == 1.0
+            pval = 0.0
+        else
+            df = n_edges - 2
+            t_stat = abs(r) * sqrt(df / (1.0 - r^2))
+            pval = 2.0 * ccdf(TDist(df), t_stat)
+        end
+    else
+        r = missing
+        fERC = missing
+        pval = missing
+    end
+
+    return (
+        subclade = clade_label,
+        n_edges = n_edges,
+        r = r,
+        fERC = fERC,
+        pval = pval,
+        shared_tips = shared_tips
+    )
 end
 
 
+function make_bittrees(species_tree::RootedTree,trees::Vector{String},filepath)
+        @assert length(getleafnames(species_tree))<129
+        tip_idx = build_species_index([species_tree])
+        bittrees = @showprogress [to_bittree(read_tree(t),tip_idx) for t in trees]
+        species_bittree = to_bittree(species_tree,tip_idx)    
+        jldsave(filepath;tip_idx,bittrees,species_bittree)
+        return bittrees, species_bittree, tip_idx
+end
 
 """
     runERC_files(trees,species_tree) → DataFrame{[i,j,branches,cor,p-value]}
