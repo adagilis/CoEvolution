@@ -167,6 +167,16 @@ function calculate_ERC_bittree(
     )
 end
 
+
+function make_bittrees(species_tree::RootedTree,trees::Vector{String},filepath)
+        @assert length(getleafnames(species_tree))<129
+        tip_idx = build_species_index([species_tree])
+        bittrees = @showprogress [to_bittree(read_tree(t),tip_idx) for t in trees]
+        species_bittree = to_bittree(species_tree,tip_idx)    
+        jldsave(filepath;tip_idx,bittrees,species_bittree)
+        return bittrees, species_bittree, tip_idx
+end
+
 """
     runERC_files(trees,species_tree) → DataFrame{[i,j,branches,cor,p-value]}
 Calculate a set of ERC values given a list of gene trees `trees` and a species tree `species_tree`. Returns DataFrame object with five columns. 
@@ -180,36 +190,35 @@ function runERC_files(trees::Vector{String},species_tree::RootedTree,out_path::A
     n_trees = length(trees)
     pairs = [(i, j) for i in 1:(n_trees - 1) for j in (i + 1):n_trees]
     isdir(out_path) || mkdir(out_path)
-    tip_idx = nothing
-    # If bittrees don't exist in outpath, make them. Otherwise load them.
-    if isfile(out_path*"bittrees.jld2")
-        load(out_path*"bittrees.jld2") 
+    bittrees_file = joinpath(out_path, "bittrees.jld2")
+    #Either open saved versions, or generate bittrees
+    bittrees, species_bittree, tip_idx = 
+    if isfile(bittrees_file)
+        saved = JLD2.load(bittrees_file)
+        saved["bittrees"],saved["species_bittree"],saved["tip_idx"]
+    else
+        make_bittrees(species_tree,trees,bittrees_file)
     end
-    #Check if tip_idx is correct (either loaded or built)
-    if tip_idx != build_species_index([species_tree])
-        @assert length(getleafnames(species_tree))<129
-        println("No bittrees found and <128 taxa, calculating.")
-        tip_idx = build_species_index([species_tree])
-        bittrees = @showprogress [to_bittree(read_tree(t),tip_idx) for t in trees]
-        species_bittree = to_bittree(species_tree,tip_idx)    
-        save(out_path*"bittrees.jld2",Dict(:tip_idx=>tip_idx,:bittrees=>bittrees,:species_bittree=>species_bittree))
-    end
+
     # Pre-calculate bit-trees for all clades
-    if clades != [""]
-        clade_bittrees = Vector{BitTree}()
-        sizehint!(clade_bittrees,length(clades))
+    has_clades = !isempty(clades) && clades != [""]
+    clade_bittrees = BitTree[]
+    all_labels = if has_clades
+        sizehint!(clade_bittrees, length(clades))
         for c in clades
             tmp_tree = deepcopy(species_tree)
-            keeptips!(species_tree,c)
-            push!(clade_bittrees,to_bittree(tmp_tree,tip_idx))
+            keeptips!(tmp_tree, c)
+            push!(clade_bittrees, to_bittree(tmp_tree, expected_tip_idx))
         end
-        #and append a value to the labels so that an "all" comparison is automatically generated
-        clade_labels = ["all",clade_labels]
+        ["all"; clade_labels]
+    else
+        ["all"]
     end
+
     # The actual computation
     p = Progress(num_comp,desc="Calculating ERC scores:",showspeed=true)
     chunks = Iterators.partition(pairs, chunk_size)
-    rows_per_pair = 1+length(clades)
+    rows_per_pair = length(all_labels)
     write_lock = ReentrantLock()
     open(Arrow.Writer, out_path*"ERC.arrow") do writer
         
@@ -228,12 +237,8 @@ function runERC_files(trees::Vector{String},species_tree::RootedTree,out_path::A
 
             for (i, j) in chunk
                 gi, gj = gene_names[i], gene_names[j]
-                for x in eachindex(clade_labels)
-                    if(clades[x]!="")
-                        subtree = clade_bittrees[x]
-                    else
-                        subtree = species_bittree
-                    end
+                for x in eachindex(all_labels)
+                    subtree = (x == 1) ? species_bittree : clade_bittrees[x - 1]
                     try                     
                         res = calculate_ERC_bittree(
                             bittrees[i],

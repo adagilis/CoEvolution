@@ -239,6 +239,7 @@ end
 
 """
     to_bittree(tree,species_to_id) -> Maps a tree to a bitmask
+    
 """
 function to_bittree(tree::RootedTree, species_to_id::Dict{String, Int})
     clades = UInt128[]
@@ -268,46 +269,6 @@ function to_bittree(tree::RootedTree, species_to_id::Dict{String, Int})
 
     tree_mask = traverse(root)
     return BitTree(tree_mask, clades, lengths)
-end
-
-"""
-    induced_branch_lengths(t::BitTree, shared::UInt128, buf::Dict{UInt128, Float64}) ->
-    Calculates branch lengths when tips are dropped.
-"""
-function induced_branch_lengths(t::BitTree, shared::UInt128, buf::Dict{UInt128, Float64})
-    empty!(buf)
-    for i in eachindex(t.clades)
-        c = t.clades[i] & shared
-        # Skip branches with no shared leaves or representing the entire shared root
-        if c != 0 && c != shared
-            buf[c] = get(buf, c, 0.0) + t.lengths[i]
-        end
-    end
-    return buf
-end
-
-"""
-    compare_bittrees!()
-"""
-function compare_bittrees!(
-    t1::BitTree,
-    t2::BitTree,
-    buf1::Dict{UInt128, Float64},
-    buf2::Dict{UInt128, Float64},
-)
-    shared = t1.mask & t2.mask
-    count_ones(shared) < 4 && return nothing  # Need at least 4 shared tips for nontrivial clades
-
-    induced_branch_lengths(t1, shared, buf1)
-    induced_branch_lengths(t2, shared, buf2)
-
-    # Match shared clades (topologies don't need to be identical!)
-    for (clade, len1) in buf1
-        if haskey(buf2, clade)
-            len2 = buf2[clade]
-            # (clade, len1, len2) is a matching internal/terminal branch pair
-        end
-    end
 end
 
 
