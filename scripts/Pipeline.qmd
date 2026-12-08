@@ -152,16 +152,13 @@ species_tree = read_tree(data_dir*focal*"/trees/astral_consensus_rerooted.newick
 tree_files = filter(endswith(".treefile"),readdir(data_dir*focal*"/trees/",join=true))
 
 #This takes a while, but saves a lot of reading time in the ERC loop. It does increase memory requirements even further, consider running `runERC_files(trefiles,species_tree)` if you are being memory limited. But, you are avoiding sum(1:length(tree_files)) file read operations, which is also probably a benefit.
-trees = [read_tree(t) for t in tree_files]
-ERC = runERC_collection(trees,species_tree;cutoff=5,min_shared=4)
+
+ERC = runERC_files(trees,species_tree;cutoff=5,min_shared=4)
 
 #Drop cases with missing data 
 ERC = ERC[findall(completecases(ERC)),:]
 disallowmissing!(ERC)
-genes = replace.(filter(endswith(".treefile"),readdir(data_dir*focal*"/trees/",join=false)),r".treefile"=>s"")
 
-ERC.i = genes[Int.(ERC.i)]
-ERC.j = genes[Int.(ERC.j)]
 ERC.gid = [join(sort([x.i,x.j]),"_") for x in eachrow(ERC)]
 
 using Arrow
