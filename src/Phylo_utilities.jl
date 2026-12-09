@@ -1,11 +1,18 @@
 using Phylo
 using PhyloNetworks
+using Memoize
+
+struct BitTree
+    mask::UInt128                       # All species present in this tree
+    clades::Vector{UInt128}             # Leaf bitmask below each branch
+    lengths::Vector{Float64}            # Corresponding branch lengths
+end
 
 """
     read_tree(file) → Phylo
 Quick utility to read a newick file in as a Phylo object.
 """
-function read_tree(file)
+@memoize function read_tree(file)
     return(open(parsenewick,file))
 end
 
@@ -68,7 +75,7 @@ end
 
 """
     breakdown_tree(tree::Phylo) → DataFrame(bl::Float64,node::String)
-labels each branch by the node it terminates in, and returns a table with the branch name and lenght
+labels each branch by the node it terminates in, and returns a table with the branch name and length. Slow compared to the bitmap solution below, but much easier for debugging.
 """
 function breakdown_tree(tree)
     sum_table=DataFrame(:bl=>missings(Float64,nbranches(tree)),:node=>missings(String,nbranches(tree)))
@@ -204,4 +211,79 @@ function run_constrained_raxml(seq,species_tree;model="LG+G8+F")
     isdir(data_dir*"trees/cnstrn") || mkdir(data_dir*"trees/cnstrn")
     cmd = `raxml-ng --evaluate --msa $data_dir/aligned/$seq --model $model --tree $cfile --prefix $data_dir/trees/cnstrn/$seq`
     run(pipeline(cmd))
+end
+
+
+
+
+
+
+
+
+#Implementing bit-set operations, a-la ERC 2.0. Much faster so long as <128 taxa. Not sure about just Bitvectors
+
+"""
+    build_species_index(tree) -> Dict
+    Takes a set of trees and returns a mapping between tips and bits
+"""
+function build_species_index(trees::AbstractVector{<:RootedTree})
+    species_to_id = Dict{String, Int}()
+    for tree in trees
+        for tip in getleafnames(tree)
+            get!(species_to_id, tip, length(species_to_id) + 1)
+        end
+    end
+    return species_to_id
+end
+
+
+"""
+    to_bittree(tree,species_to_id) -> Maps a tree to a bitmask
+    
+"""
+function to_bittree(tree::RootedTree, species_to_id::Dict{String, Int})
+    clades = UInt128[]
+    lengths = Float64[]
+    root = Phylo.getroot(tree)
+
+    # Post-order traversal: returns bitmask of leaves under `node`
+    function traverse(node)::UInt128
+        if Phylo.isleaf(tree, node)
+            id = species_to_id[Phylo.getnodename(tree, node)]
+            return UInt128(1) << (id - 1)
+        end
+
+        mask = UInt128(0)
+        for child in Phylo.getchildren(tree, node)
+            child_mask = traverse(child)
+            branch = Phylo.getinbound(tree, child)
+            len = getlength(tree, branch)
+            if !ismissing(len)
+                push!(clades, child_mask)
+                push!(lengths, Float64(len))
+            end
+            mask |= child_mask
+        end
+        return mask
+    end
+
+    tree_mask = traverse(root)
+    return BitTree(tree_mask, clades, lengths)
+end
+
+
+function project_rates!(
+    rates_buf::Dict{UInt128, Float64},
+    tree::BitTree,
+    shared_mask::UInt128
+)
+    empty!(rates_buf)
+    for i in eachindex(tree.clades)
+        c = tree.clades[i] & shared_mask
+        # Exclude empty clades and the full-tree root clade
+        if c != 0 && c != shared_mask
+            rates_buf[c] = get(rates_buf, c, 0.0) + tree.lengths[i]
+        end
+    end
+    return rates_buf
 end
