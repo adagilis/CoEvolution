@@ -1,0 +1,311 @@
+
+## Load data
+
+```{julia}
+path = "/mnt/d/Projects/CoEvolution/"
+using Pkg;Pkg.activate(path)
+using TidierDB, MixedModels, CairoMakie, LaTeXStrings, AnovaMixedModels, Effects, StatsBase
+
+function get_data(filter,select)
+    con = DBInterface.connect(DuckDB.DB(path*"data/ERC.duckdb"))
+    table = db_table(con,"D_melanogaster")
+    ret = @eval @chain $table begin;
+        @filter($filter)
+        @select($select)
+        @collect
+        end
+return(ret)
+end
+
+function get_data(select)
+    con = DBInterface.connect(DuckDB.DB(path*"data/ERC.duckdb"))
+    table = db_table(con,"D_melanogaster")
+    ret = @eval @chain $table begin;
+        @select($select)
+        @collect
+        end
+    return(ret)
+end
+```
+
+## General density:
+Plot the density of fERC and rfERC, split by between vs within chromosomes.
+
+```{julia}
+selection= "fERC,rfERC,chr_i,chr_j"
+subset = get_data(selection)
+
+## reorg.
+replace!(subset.chr_i,"mitochondrion_genome"=>"MT")
+replace!(subset.chr_j,"mitochondrion_genome"=>"MT")
+subset.chr_combo = [join(sort([x.chr_i,x.chr_j]),"-") for x in eachrow(subset)]
+
+chrs = ["2L","2R","3L","3R","4","X","Y","MT"]
+filter!(row->row.chr_i ∈ chrs && row.chr_j ∈ chrs,subset)
+
+mean_ferc = mean(subset.fERC)
+mean_rferc = mean(subset.rfERC)
+chr_combos = collect(Iterators.product(chrs,chrs))
+
+set_range = [-6,6]
+set_alpha = 0.75
+stwidth=1
+fig = Figure()
+panel_1 = fig[1,1] = GridLayout()
+for (i,j) in Iterators.product(1:length(chrs),1:length(chrs))
+    ax = Axis(panel_1[i,j],xticks=[-4,-2,0,2,4])
+    hidexdecorations!(ax,grid=false)
+    hideydecorations!(ax)
+    if(i==1)
+        Label(panel_1[1,j,Top()],chrs[j])
+    end
+    if(j==1)
+        Label(panel_1[i,1,Left()],chrs[i])
+    end
+    subsubset = @view subset[subset.chr_combo .== join(sort([chrs[i],chrs[j]]),"-"),:]
+    if(i < j)
+        density!(ax,subsubset.fERC,color=:x,colormap = :thermal,strokecolor=:black,alpha=set_alpha,strokewidth=stwidth,colorrange=set_range)
+        xlims!(ax,set_range)
+        vlines!(ax,mean_ferc,color=:red,linestyle=:dot)
+        vlines!(ax,mean(subsubset.fERC),color=:red)
+    elseif (i == j)
+        ds_1 = density!(ax,subsubset.fERC,color=:x,colormap = :thermal,strokecolor=:black,alpha=set_alpha,strokewidth=stwidth,colorrange=set_range)
+        ds_2 = density!(ax,subsubset.rfERC,color=:x,colormap = :vik,strokecolor=:black,alpha=set_alpha,strokewidth=stwidth,colorrange=set_range)
+        xlims!(ax,set_range)
+        vlines!(ax,mean_ferc,color=:red,linestyle=:dot,label=L"\bar{fERC} (all)")
+        vlines!(ax,mean(subsubset.fERC),color=:red,label=L"\bar{fERC} (subset)")
+        vlines!(ax,mean_rferc,color=:blue,linestyle=:dot,label=L"\bar{rfERC} (all)")
+        vlines!(ax,mean(subsubset.rfERC),color=:blue,label=L"\bar{rfERC} (subset)")
+        if(j==5)
+            Colorbar(fig[1,2],ds_1,label=L"fERC")
+            Colorbar(fig[2,1],ds_2,vertical=false,flipaxis=false,label=L"rfERC")
+            Legend(fig[:,3],ax,"Mean Values",framevisible=false)
+        end
+    else
+        density!(ax,subsubset.rfERC,color=:x,colormap = :vik,strokecolor=:black,alpha=set_alpha,strokewidth=stwidth,colorrange=set_range)
+        xlims!(ax,set_range)
+        vlines!(ax,mean_rferc,color=:blue,linestyle=:dot)
+        vlines!(ax,mean(subsubset.rfERC),color=:blue)
+    end
+end
+colgap!(panel_1,0)
+rowgap!(panel_1,0)
+colgap!(fig.layout,0)
+rowgap!(fig.layout,0)
+
+save("data/dipterans/plots/D_melanogaster_fERC_rfERC_density.pdf",fig,width=7,height=7)
+```
+
+## LMM: Same vs different chromosomes
+
+Quick model fit to test if interactions on the same vs different chromosomes are at all different in rfERC.
+
+```{julia}
+selection = "rfERC,same_chr,i,j"
+subset = get_data(selection)
+
+lmm_chrs = lmm(@formula(rfERC~same_chr+(1|i)+(1|j)),subset)
+
+design = Dict(:same_chr=>["same","different"])
+effs_chr = effects(design,lmm_chrs)
+
+fig=Figure(size=(1200,400));
+panel_a = fig[1,1] = GridLayout();
+ax = Axis(panel_a[1,1],
+    xlabel="",
+    ylabel="Pair on ___ chromosome",
+    ygridvisible=false,
+    yticks=([0.25,0.5],["same","different"] ),
+    xticks=([-3,0,3],["","",""]));
+
+hidexdecorations!(ax,grid=false)
+for i in reverse(1:2)
+    ds = density!(ax,subset.rfERC[findall(subset.same_chr .== ["same","different"][i])],offset=i/4,color=:x,colormap=:vik,colorrange=(-6,6),strokewidth=1,strokecolor=:black,alpha=0.75)
+    rangebars!(ax,[i/4+0.125],[effs_chr.lower[i]],[effs_chr.upper[i]],direction=:x,whiskerwidth=10,color=:black)
+    scatter!(ax,effs_chr.rfERC[i],i/4+0.125,marker=:diamond,color=:black)
+    Colorbar(panel_a[2,1],ds,label=L"rfERC",vertical=false,flipaxis=false)
+end
+
+bracket!(ax,Point(0.1,0.375),Point(0.1,0.625),text=L"p<1e^{-99}",offset=5,textoffset=30,orientation=:down,rotation=0,style=:square)
+
+xlims!(ax,-6,6)
+rowgap!(panel_a,0)
+```
+
+### LMM_chrs
+Linear mixed model fit by maximum likelihood
+ rfERC ~ 1 + same_chr + (1 | i) + (1 | j)
+      logLik       -2 logLik          AIC             AICc            BIC       
+ -123981257.3008  247962514.6016  247962524.6016  247962524.6016  247962605.0789
+
+Variance components:
+            Column    Variance  Std.Dev. 
+i        (Intercept)  0.0049325 0.0702320
+j        (Intercept)  0.0052732 0.0726169
+Residual              1.8110052 1.3457359
+ Number of obs: 72236463; levels of grouping factors: 12218, 12218
+
+  Fixed-effects parameters:
+─────────────────────────────────────────────────────────
+                      Coef.   Std. Error      z  Pr(>|z|)
+─────────────────────────────────────────────────────────
+(Intercept)     -0.00163349  0.000966897  -1.69    0.0911
+same_chr: same   0.0295488   0.000402372  73.44    <1e-99
+─────────────────────────────────────────────────────────
+
+
+## LMM: Technical issues: rfERC and shared edges
+One reason to swap to rfERC is that fERC is impacted by the number of edges, but rfERC does not visually seem to be. We examine and plot the results here:
+
+```{julia}
+selection="fERC,rfERC,n_edges,i,j"
+subset=get_data(selection)
+lmod_edges_ferc = lmm(@formula(fERC~n_edges+(1|i)+(1|j)),subset)
+lmod_edges_rferc = lmm(@formula(rfERC~n_edges^2+n_edges+(1|i)+(1|j)),subset)
+design = Dict(:n_edges=>4:4:110)
+eff_1 = effects(design,lmod_edges_ferc)
+eff_2 = effects(design,lmod_edges_rferc)
+
+points = [Point2f(x.n_edges,x.rfERC) for x in eachrow(subset)]
+
+panel_b = fig[1,2] = GridLayout()
+ax2 = Axis(panel_b[1,1],
+    xlabel="Number of Shared Branches",
+    ylabel=L"rfERC",xgridvisible=false)
+
+ds = datashader!(ax2,points,colormap=:Blues,colorscale=Makie.pseudolog10,binsize=5)
+band!(ax2,eff_2.n_edges,eff_2.lower,eff_2.upper,color=:white)
+lines!(ax2,eff_2.n_edges,eff_2.rfERC,color=:black)
+ylims!(ax2,-6,6)
+Colorbar(panel_b[1,2],ds,label="Count")
+colgap!(panel_b,0)
+```
+
+### Lmod1:
+Linear mixed model fit by maximum likelihood
+ fERC ~ 1 + n_edges + (1 | i) + (1 | j)
+     logLik       -2 logLik         AIC           AICc            BIC      
+ -24390764.5291  48781529.0582  48781539.0582  48781539.0582  48781611.5508
+
+Variance components:
+            Column   Variance Std.Dev. 
+i        (Intercept)  0.175463 0.418883
+j        (Intercept)  0.199866 0.447064
+Residual              1.630706 1.276991
+ Number of obs: 14629062; levels of grouping factors: 12204, 12204
+
+  Fixed-effects parameters:
+──────────────────────────────────────────────────────
+                  Coef.  Std. Error        z  Pr(>|z|)
+──────────────────────────────────────────────────────
+(Intercept)  -0.649918   0.00576423  -112.75    <1e-99
+n_edges       0.0395893  3.00911e-5  1315.65    <1e-99
+──────────────────────────────────────────────────────
+
+
+### Lmod2:
+Linear mixed model fit by maximum likelihood
+ rfERC ~ 1 + n_edges + (1 | i) + (1 | j)
+     logLik       -2 logLik         AIC           AICc            BIC      
+ -24404480.9694  48808961.9388  48808971.9388  48808971.9388  48809044.4314
+
+Variance components:
+            Column   Variance Std.Dev. 
+i        (Intercept)  0.581535 0.762584
+j        (Intercept)  0.589741 0.767946
+Residual              1.630713 1.276994
+ Number of obs: 14629062; levels of grouping factors: 12204, 12204
+
+  Fixed-effects parameters:
+──────────────────────────────────────────────────────
+                  Coef.  Std. Error        z  Pr(>|z|)
+──────────────────────────────────────────────────────
+(Intercept)  -1.67446    0.00993424  -168.55    <1e-99
+n_edges       0.0394524  3.0566e-5   1290.73    <1e-99
+──────────────────────────────────────────────────────
+
+### Quick points
+
+Both models show the same exact slope - this kind of makes sense since rfERC is a partially linear transformation of ferc, and the non-linear effects get captured in the random effects. On the other hand, despite significance, the effect sizes are hard to gauge. 
+
+## LMM X: Distance on chromosome, including interaction
+
+Model to test for whether different chromosomes show different slopes.
+
+```{julia}
+filter = """ same_chr == "same" """
+select = "rfERC,i,j,chr_i,dist"
+subset = get_data(filter,select)
+#limit to the larger chromosomes for power - model underteremined otherwise
+chrs = ["2L","2R","3L","3R","X"]
+subset = subset[findall(subset.chr_i .∈ [chrs]),:]
+lmod3 = lmm(@formula(rfERC~dist*chr_i+(1|i)+(1|j)),subset)
+
+an3 = anova(lmod3)
+design = Dict(:chr_i=>chrs,:dist=>1:100000:30000000)
+eff_3 = effects(design,lmod3)
+
+points = [Point2f(log10(x.dist+1),x.rfERC) for x in eachrow(subset[findall(subset.same_chr .=="same"),[:dist,:rfERC]])]
+
+
+panel_c = fig[1,3] = GridLayout()
+ax3 = Axis(panel_c[1,1],
+    xlabel="(Distance (bp)",
+    ylabel=L"rfERC",
+    xgridvisible=false,
+    ygridvisible=false,
+    xticks=([0,2,4,6],[L"10^0",L"10^2",L"10^4",L"10^6"]),
+    yticks=[-6,-4,-2,0,2,4,6])
+#Density map of points
+
+ds = datashader!(ax3,points,colormap=:Blues,colorscale=Makie.pseudolog10)
+ylims!(ax3,-6,6)
+
+for c in 1:5
+    subeff = eff_3[findall(eff_3.chr_i .== chrs[c]),:]
+    band!(ax3,log10.(subeff.dist),subeff.lower,subeff.upper,color=:white)
+    lines!(ax3,log10.(subeff.dist),subeff.rfERC,linewidth=1,color=cols[c])
+end
+Colorbar(panel_c[1,2],ds;label="Pairs of Genes")
+text!(ax3,[2,2],[0.25,-0.5],color=cols[[5,4]];text=["X","autosomes"])
+colgap!(panel_c,0)
+
+Label(fig[1,1,TopLeft()],"A",font=:bold,fontsize=20)
+Label(fig[1,2,TopLeft()],"B",font=:bold,fontsize=20)
+Label(fig[1,3,TopLeft()],"C",font=:bold,fontsize=20)
+
+save(path*"data/dipterans/plots/D_melanogaster_fig1_alt.pdf",fig,width=12,height=4)
+```
+
+Output:
+I do want to run an Anova here, but the data is big enough I think it'll crash. Worth the shot though.
+```
+Minimizing 36    Time: 0:17:32 (29.23  s/it)
+Linear mixed model fit by maximum likelihood
+ rfERC ~ 1 + dist + chr_i + dist & chr_i + (1 | i) + (1 | j)
+     logLik       -2 logLik         AIC           AICc            BIC      
+ -25153499.3329  50306998.6658  50307024.6658  50307024.6658  50307213.1440
+
+Variance components:
+            Column   Variance Std.Dev. 
+i        (Intercept)  0.011808 0.108664
+j        (Intercept)  0.011351 0.106542
+Residual              1.819191 1.348774
+ Number of obs: 14626173; levels of grouping factors: 12109, 12109
+
+  Fixed-effects parameters:
+─────────────────────────────────────────────────────────────
+                         Coef.   Std. Error       z  Pr(>|z|)
+─────────────────────────────────────────────────────────────
+(Intercept)        0.0286063    0.00385964     7.41    <1e-12
+dist              -2.54515e-9   1.99725e-10  -12.74    <1e-36
+chr_i: 2R          0.0101621    0.00520886     1.95    0.0511
+chr_i: 3L          0.00542421   0.00523508     1.04    0.3001
+chr_i: 3R          0.00202281   0.0049488      0.41    0.6827
+chr_i: X           0.0875643    0.00573648    15.26    <1e-51
+dist & chr_i: 2R  -1.43318e-9   2.68754e-10   -5.33    <1e-07
+dist & chr_i: 3L   1.42382e-9   2.54181e-10    5.60    <1e-07
+dist & chr_i: 3R   9.38046e-10  2.26852e-10    4.14    <1e-04
+dist & chr_i: X    9.50904e-10  3.03557e-10    3.13    0.0017
+─────────────────────────────────────────────────────────────
+```

@@ -104,6 +104,7 @@ end
 
 # Memoized: Pure DataFrame computation: might be too much memory burden, sadly
 @memoize function get_interactions(gene)
+    con = DBInterface.connect(DuckDB.DB("data/ERC.duckdb"))
     return disk_cache("interactions", gene) do
         dros_table = db_table(con, "D_melanogaster")
         ERC_table = @eval @chain $dros_table begin
@@ -121,6 +122,7 @@ end
 
 #Heavy DuckDB queries and vector transformations ONLY, cached for later searches
 function get_plot_data(gene)
+    con = DBInterface.connect(DuckDB.DB("data/ERC.duckdb"))
     return disk_cache("plot_data", gene) do
         chr_order = ["2L", "2R", "3L", "3R", "4", "X", "Y", "mitochondrion_genome"]
         chr_lengths = [23312347, 25254477, 28012551, 32067996, 1271129, 23107330, 3666928]
