@@ -1,0 +1,117 @@
+---
+
+
+---
+
+# Introduction
+
+The results of our pipeline are many millions of interactions. To make these results easier to parse/visualize, we provide this basic dashboard that lets you query interactions for any gene and generate figures analogous to those made for _Sxl_ in the manuscript. This is built as a `Bonito` app, which _should_ display neatly within `Quarto` documents. We are also hoping to host this as a tool online for anyone who does not want to download the entire data-set and run locally, but we provide this code so you have the option, and can visualize the results for your model system/gene of interest.
+
+## Loading dependencies
+
+Most of the dependencies for the app have been moved to their own project file, allowing the ERC calculations to be a bit lighter.
+
+```{julia}
+using Pkg;Pkg.activate("Dashboard")
+
+
+```
+
+
+
+```{julia}
+
+dashboard = App() do session
+    search_query = Observable("")
+    selected_gene = Observable("NP_001259303.1")
+    active_tab = Observable("Overview") 
+    
+    search_box = DOM.input(
+        id = "gene-search",
+        value = search_query,
+        type = "text",
+        placeholder = "Search by gene symbol, ID, or alias (e.g., p53)...",
+        oninput = js"function(event) { $(search_query).notify(event.target.value); }",
+        style = "width: 100%; padding: 12px; font-size: 16px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;"
+    )
+
+    search_results = map(search_query) do query
+        if length(query) < 2
+            return DOM.div("Type at least 2 characters to search...", style="color: #888; padding: 10px;")
+        end
+        
+        q = lowercase(query)
+        matches = filter(GENE_DB) do g
+            contains(lowercase(coalesce(g.symbol, "")), q) || 
+            contains(lowercase(coalesce(g.id, "")), q) ||
+            contains(lowercase(coalesce(g.alias, "")), q)
+        end
+        
+        if isempty(matches)
+            return DOM.div("No matching genes found.", style="color: #d9534f; padding: 10px;")
+        end
+        
+        top_matches = first(matches, 10)
+        items = map(top_matches) do g
+            DOM.div(
+                DOM.div(DOM.strong(g.symbol), " (", g.id, ")"),
+                DOM.div("Aliases: ", join(g.alias, ", "), style="font-size: 12px; color: #666;"),
+                style = "padding: 10px; border-bottom: 1px solid #eee; cursor: pointer; background: #fff; transition: background 0.2s;",
+                onclick = js"""function(event) {
+                    $(selected_gene).notify($(g.id));
+                    $(search_query).notify(''); 
+                    $(active_tab).notify('Overview');
+                }"""
+            )
+        end
+        
+        return DOM.div(
+            items..., 
+            style="border: 1px solid #ccc; border-top: none; border-radius: 0 0 4px 4px; max-height: 400px; overflow-y: auto; box-shadow: 0 4px 6px rgba(0,0,0,0.1);"
+        )
+    end
+    
+    header_view = map(selected_gene) do gene
+        DOM.h2("Currently Viewing: $gene", style="color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 10px;")
+    end
+
+    dynamic_view = map(active_tab, selected_gene) do tab, gene
+        if tab == "Overview"
+            return stats_view(gene)
+        elseif tab == "Plot"
+            return DOM.div(DOM.h3("Plot View"),DOM.tbody("This is an interactive figure. Hover over points to identify genes.") ,figure_view(gene))
+        elseif tab == "Interactions"
+            return interactions_view(gene)
+        elseif tab == "GO"
+            return go_view(gene)
+        else 
+            return stats_view(gene)
+        end
+    end
+
+    tab_bar = DOM.div(
+        DOM.button("Overview", onclick=js"function(event) { $(active_tab).notify('Overview'); }"),
+        DOM.button("Plot", onclick=js"function(event) { $(active_tab).notify('Plot'); }"),
+        DOM.button("Interactions", onclick=js"function(event) { $(active_tab).notify('Interactions'); }"),
+        DOM.button("GO", onclick=js"function(event) { $(active_tab).notify('GO'); }"),
+        style="display: flex; gap: 10px; margin-bottom: 20px;"
+    )
+
+    return DOM.div(
+        style = "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px;",
+        DOM.h1("Co-evolutionary Analytics Dashboard"),
+        DOM.p("Search across 12,000+ genes by symbol or Ensembl ID."),
+        DOM.div(
+            search_box,
+            search_results,
+            style="position: relative; margin-bottom: 40px; max-width: 600px; z-index: 100;"
+        ),
+        header_view,
+        tab_bar,
+        dynamic_view
+    )
+end
+
+server = Bonito.Server(dashboard, "0.0.0.0", 8080)
+
+```

@@ -6,11 +6,11 @@ function spec_table(db,table)
     return(db_table(con,table))
 end
 
-function mean_gene(db,table,gene)
+function mean_gene(db,table,gene,val)
     tab = spec_table(db,table)
     vals = @eval @chain $tab begin;
         @filter(i == $(String(gene)) || j == $(String(gene)) )
-        @select(fERC)
+        @select($val)
         @collect
     end
     return(mean(vals[:,1]))

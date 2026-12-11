@@ -1,13 +1,13 @@
 ---
-','---
 title: "Pipeline example"
+author: A.J. Dagilis
 format: pdf
 engine: julia
 execute:
     echo: true
     eval: false
 julia: 
-    exeflags: ["--project=../CoEvolution"]
+    exeflags: ["--project=@../CoEvolution","-L","project_config.jl"]
 ---
 
 # Introduction
@@ -22,7 +22,6 @@ Once Julia is installed, run the below script:
 
 ```{julia}
 using Pkg
-Pkg.add("DrWatson")
 Pkg.activate("CoEvolution")
 Pkg.instantiate()
 ```
@@ -38,7 +37,7 @@ If you would like to use this pipeline to download and prep data, make sure you 
 
 5)  [datasets-cli](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/command-line-tools/download-and-install/)
 6)  [ncbi e-utils](https://www.ncbi.nlm.nih.gov/books/NBK179288/)
-7)  seq-kit
+7)  [seq-kit](https://bioinf.shenwei.me/seqkit/)
 
 Hopefully Julia is up and running at this point, so we can begin on the main steps of the analysis.
 
@@ -46,24 +45,6 @@ Hopefully Julia is up and running at this point, so we can begin on the main ste
 
 The below codeblock is where you can define the major parameters for the pipeline (taxon, focal species, outgroup, directory). The nature of this pipeline means it might be a good idea to just have these in the `Project.toml` file, but I know people will be more afraid of editing a file they can't see versus running code-blocks in a somewhat familiar interface.
 
-```{julia}
-#| label: initialization
-#| echo: true
-
-using DrWatson
-@quickactivate 
-
-#Set these values for your own analysis. Taxon can be given as plain-text, but use ncbi taxon ids when possible.
-taxon = "Diptera"
-data_dir = datadir("dipterans/") #The default place for all of the files, but give the absolute path of wherever data is meant to go otherwise.
-#Specify the focal species for the analysis.
-focal= "D_melanogaster"
-#Specify an outgroup - necessary for ASTRAL-IV to adequately make a species tree.
-outgroup_ncbi_id = "Ctenocephalides felis"
-outgroup = "C_felis"
-include(srcdir("Stats_utilities.jl"))
-include(srcdir("Phylo_utilities.jl"))
-```
 
 # Prep data
 
@@ -93,6 +74,7 @@ The main bulk of computational time is in the below block. Detecting reciprocal 
 
 ```{julia}
 #| label: find orthologs
+#| eval: false
 #Now run the below, and go off to grab some tea, or take a break for the day.
 species = replace.(filter(endswith(".faa"),readdir(data_dir*"seqs/")),r".faa"=>"")
 all_orthologs = find_orths(focal,species,data_dir)
@@ -114,6 +96,7 @@ Next we generate trees for each gene. Earlier versions we constrained the tree t
 
 ```{julia}
 #| label: Tree Generation
+#| eval: false
 using FLoops
 using ProgressMeter
 
@@ -143,7 +126,7 @@ run(cmd)
 
 If you are using your own trees, start here!
 
-You will need to specify the species tree and the list of gene trees. If you have followed the pipeline so far, they are located in the `data/taxon/focal/trees` folder.
+You will need to specify the species tree and the list of gene trees. If you have followed the pipeline so far, they are located in the `data/<taxon>/<focal>/trees` folder.
 
 ```{julia}
 #| label: ERC calculations
@@ -151,19 +134,22 @@ You will need to specify the species tree and the list of gene trees. If you hav
 species_tree = read_tree(data_dir*focal*"/trees/astral_consensus_rerooted.newick")
 tree_files = filter(endswith(".treefile"),readdir(data_dir*focal*"/trees/",join=true))
 
-#This takes a while, but saves a lot of reading time in the ERC loop. It does increase memory requirements even further, consider running `runERC_files(trefiles,species_tree)` if you are being memory limited. But, you are avoiding sum(1:length(tree_files)) file read operations, which is also probably a benefit.
+#The below is the core computation and is quite fast ~ 12 minutes on a moderately powerful laptop using 12 threads. 
+runERC_files(tree_files,species_tree,data_dir*focal*"/";cutoff=5,min_shared=4)
 
-ERC = runERC_files(trees,species_tree;cutoff=5,min_shared=4)
-
-#Drop cases with missing data 
+#We next want to trim the file so it's a bit more manageable - this takes longer than the actual calculation. The quick work-around is to only load in completecases in later steps, but since I'll be uploading the ERC tables to figshare I'd like them to be more presentable.
+using Arrow, DataFrames
+ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC.arrow"))
 ERC = ERC[findall(completecases(ERC)),:]
 disallowmissing!(ERC)
 
+#create an id for each interaction that can be searched rapidly later.
 ERC.gid = [join(sort([x.i,x.j]),"_") for x in eachrow(ERC)]
 
-using Arrow
-Arrow.write(data_dir*focal*"_ERC.arrow",ERC)
-ERC = DataFrame(Arrow.Table(data_dir*focal*"_ERC.arrow"))
+#Save back out. 
+Arrow.write(data_dir*focal*"/ERC.arrow",ERC)
+#And read it back in for the next few scripts
+ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC.arrow"))
 ```
 
 ## Gene Table Annotation and comparisons
@@ -176,54 +162,119 @@ One element you will need to define manually is `chr_dict`. The `chr_dict` is ju
 #| label: gene_table import
 include(srcdir("Annotation_functions.jl"))
 
-genes = replace.(filter(endswith(".treefile"),readdir(data_dir*focal*"trees/",join=false)),r".treefile"=>s"")
+genes = replace.(filter(endswith(".treefile"),readdir(data_dir*focal*"/trees/",join=false)),r".treefile"=>s"")
 
-gene_table = DataFrame(gene=genes,
-    stable_id=missings(String,length(genes)),
-    name=missings(String,length(genes)),
-    chr=missings(String,length(genes)),
-    pos_1=missings(Int64,length(genes)),
-    pos_2=missings(Int64,length(genes)),
-    description=missings(String,length(genes)),
-    num_rbh=missings(Int64,length(genes)))
-
-#Can't query all 12k at once, split into chunks of 200
-part_size=200
-parts = collect(Iterators.partition(genes,part_size))
-for gs in 1:length(parts)
-    gene_names = copy(parts[gs])
-    subtable = find_name(gene_names,"dmelanogaster_gene_ensembl")
-    rows = indexin(subtable.gene,genes)
-    gene_table[rows,2:7] = subtable[:,2:7]
-    gene_table.num_rbh[(1:length(gene_names)).+part_size*(gs-1)] = num_rbh.(gene_names)
-end
-
-#For genes with no Ensembl annotation, we look in the gff file to at least get location data
-
+#BioMart is broken, so Ensembl annotations are out. Simpler approach - gff file. 
 using CSV
 
 gff_table = CSV.read(data_dir*focal*"_genes.gff",DataFrame,header=false,skipto=9)
 gff_table = gff_table[completecases(gff_table),:]
 
-chr_dict = Dict("NC_004354.4"=>"X","NT_033779.5"=>"2L","NT_033778.4"=>"2R","NT_037436.4"=>"3L","NT_033777.3"=>"3R","NC_004353.4"=>"4","NC_024512.1"=>"Y","NC_024511.2"=>"MT")
+chr_dict = Dict("NC_004354.4"=>"X","NT_033779.5"=>"2L","NT_033778.4"=>"2R","NT_037436.4"=>"3L","NT_033777.3"=>"3R","NC_004353.4"=>"4","NC_024512.1"=>"Y","NC_024511.2"=>"MT","mitochondrial-genome"=>"MT")
 
 gff_table.Column1 = [get(chr_dict,c,"NA") for c in gff_table.Column1]
 to_do_genes = findall(ismissing.(gene_table.chr))
-for g in to_do_genes
-    subtable = gff_table[findall(occursin.(genes[g],gff_table.Column9)),:]
-    if size(subtable)[1] > 0
-        gene_table.chr[g] = subtable.Column1[1]
-        gene_table.pos_1[g] = minimum(subtable.Column4)
-        gene_table.pos_2[g] = maximum(subtable.Column5)
-    end
+
+function get_gff_field(gff_row::String,field::String)
+    attrs = split(gff_row.Column9, ";")
+    idx = findfirst(startswith(field), attrs)
+    return isnothing(idx) ? missing : replace(attrs[idx], field => "", count=1)
 end
 
+function gff_get_vals(gene::String)
+    subtable = @view gff_table[findall(occursin.(gene,gff_table.Column9)),:]
+    if size(subtable)[1] > 0
+        chr = subtable.Column1[1]
+        pos_1 = minimum(subtable.Column4)
+        pos_2 = maximum(subtable.Column5)
+        name = get_gff_field(subtable[1,:],"gene=")
+        desc = get_gff_field(subtable[1,:],"product=")
+        rbh = num_rbh(gene)
+        stable_id_row = split(get_gff_field(subtable[1,:],"Dbxref="),",")
+        idx = findfirst(startswith.(stable_id_row,"FLYBASE:FBgn"))
+        stable = isnothing(idx) ? missing : replace(stable_id_row[idx],"FLYBASE:"=>"")
+    else
+        chr=missing
+        pos_1=missing
+        pos_2=missing
+        name=missing
+        desc=missing
+        rbh=missing
+        stable=missing
+    end
+    return (gene=gene,stable_id=stable,chr=chr,pos_1=pos_1,pos_2=pos_2,name=name,desc=desc,num_rbh=rbh)
+end
+
+gene_table = DataFrame([gff_get_vals(g) for g in genes])
+
 CSV.write(data_dir*focal*"_gene_table.csv",gene_table)
+```
+
+And adding ERC specific values. Way faster when ERC pre-saved as a duckdb file.
+
+```{julia}
+
+agg_i = DataFrames.combine(groupby(ERC, :i),
+    :fERC => sum => :sum_fERC,
+    :n_edges => sum => :sum_edges,
+    :r => sum => :sum_r,
+    nrow   => :n
+)
+rename!(agg_i, :i => :gene)
+
+agg_j = DataFrames.combine(groupby(ERC, :j),
+    :fERC => sum => :sum_fERC,
+    :n_edges => sum => :sum_edges,
+    :r => sum => :sum_r,
+    nrow   => :n
+)
+rename!(agg_j, :j => :gene)
+
+aggregated = DataFrames.combine(groupby(vcat(agg_i, agg_j), :gene),
+    :sum_fERC => sum => :total_fERC,
+    :sum_edges => sum => :total_edges,
+    :sum_r => sum => :total_r,
+    :n         => sum => :total_count
+)
+
+aggregated.mean_fERC = aggregated.total_fERC ./ aggregated.total_count
+aggregated.mean_r = aggregated.total_r ./ aggregated.total_count
+aggregated.mean_shared = aggregated.total_edges ./ aggregated.total_count
+gene_table = leftjoin(gene_table,aggregated[:,[:gene,:mean_r,:mean_fERC,:mean_shared]],on=:gene)
+#Drop genes that just had no information, for whatever reason (likely - trees failed to build)
+deleteat!(gene_table,findall(isnothing.(gene_table.mean_shared)))
+CSV.write(data_dir*focal*"/annotated_gene_table.csv",gene_table)
 ```
 
 ## ERC network analysis
 
 ### Finding significant edges
+
+There are two approaches to a "significant" edge. First, we can simulate a bunch of trees and find a cut-off value of fERC for trees that resemble those in our dataset. This identifies pairs of genes that co-evolve more than expected given the species tree.
+
+```{julia}
+using MultipleTesting, StatsBase
+include(srcdir("ERC_simulations.jl"))
+
+simulated_trees = simulate_tree_set(species_tree,1,5000,Int(median(ERC.shared_tips)),Int(maximum(ERC.shared_tips)),focal)
+#Place simulated data in subfolder
+runERC(simulated_trees,species_tree,data_dir*focal*"/simulated/")
+simERC = DataFrame(Arrow.Table(data_dir*focal*"/simulated/ERC.arrow"))
+simERC = simERC[findall(completecases(simERC)),:]
+disallowmissing!(simERC)
+null_cdf = ecdf(simERC.fERC)
+ERC.null_quant = null_cdf.(ERC.fERC)
+
+#And add adjusted pvals to the regular data while we are at it
+ERC.pval_adj = adjust(collect(ERC.pval),BenjaminiHochberg())
+
+#Significant edges -> adjusted pval <0.05 and quantile >95% of simulations
+
+sig_ERC = ERC[findall(ERC.pval_adj.<0.05 .&& ERC.null_quant .> 0.95),:]
+CSV.write(data_dir*focal*"/sig_erc_ints.csv",sig_ERC)
+```
+
+The second approach is to look at pairs of genes that co-evolve more than might be expected for that particular interaction. We first calculate an expected $fERC$ score given the average $fERC$ for all genes, and the mean fERC of each gene in the interaction. We then look at the residual values (labeled as $rfERC$) and examine the network of such significant values. $rfERC$ is also broadly useful for later analyses of GO enrichment, since it's a natural framework to ask whether a gene co-evolves with any particular GO group more than expected given co-evolution with that group in general.
 
 ```{julia}
 #BH corrected p-values
@@ -234,20 +285,20 @@ id_i = indexin(ERC.i,gene_table.gene)
 id_j = indexin(ERC.j,gene_table.gene)
 mean_ferc = mean(filter(isfinite,ERC.fERC))
 
-
+gene_table = CSV.read(data_dir*focal*"/annotated_gene_table.csv",DataFrame)
 #Just use residuals from additive expectation! duh! 
 fNull = gene_table.mean_fERC[id_i] .+ gene_table.mean_fERC[id_j] .- mean_ferc
 cor_fERC = ERC.fERC .- fNull
 #We can change these to z-scores and even get out significance testing!
 z_ERC = (cor_fERC .- mean(cor_fERC)) ./ std(cor_fERC)
-p_vals = 2 .*(1 .- cdf.(Normal(),abs.(z_ERC)))  #I'm assuming they are normally distributed here - check if true!
+p_vals = 2 .*(1 .- cdf.(Normal(),abs.(z_ERC))) #Doing two-tailed test here, but probably should focus on more co-evolution than expected. The numbers are small enough that I am not too fussed though
 p_vals_adj = adjust(p_vals,BenjaminiHochberg())
 
 ERC.rfERC = cor_fERC
 ERC.rpvals_adj = p_vals_adj
 
-sig_ERC = ERC[findall(p_vals_adj.<0.05),:]
-CSV.write(data_dir*focal*"_sig_ints.csv",sig_ERC)
+sig_rfERC = ERC[findall(p_vals_adj.<0.05),:]
+CSV.write(data_dir*focal*"/sig_rferc_ints.csv",sig_rfERC)
 ```
 
 ### Broad analysis of scores
@@ -255,9 +306,9 @@ CSV.write(data_dir*focal*"_sig_ints.csv",sig_ERC)
 We start by looking at the broad set of ERC scores. How do they compare to some potential theoretical nulls, and do they map to any interesting gene features?
 
 ```{julia}
-gene_table = CSV.read(data_dir*focal*"_gene_table.csv",DataFrame)
+gene_table = CSV.read(data_dir*focal*"/gene_table.csv",DataFrame)
 using Arrow
-ERC = DataFrame(Arrow.Table(data_dir*focal*"_ERC.arrow"))
+ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC.arrow"))
 
 id_i = indexin(ERC.i,gene_table.gene)
 id_j = indexin(ERC.j,gene_table.gene)
@@ -277,128 +328,205 @@ ERC.same_chr .= "different"
 ERC.same_chr[intra] .= "same"
 ERC.dist[intra] = [range_dist([x.pos_i_1,x.pos_i_2],[x.pos_j_1,x.pos_j_2]) for x in eachrow(ERC[intra,:])]
 
-Arrow.write(data_dir*focal*"_ERC_annotated.arrow",ERC)
+Arrow.write(data_dir*focal*"/ERC_annotated.arrow",ERC)
 ```
 
-Next, some summaries for the gene_table:
+Next, some summaries for the gene_table (significant edges)
 
 ```{julia}
-#Annotate the gene table.sig_
-function indexInERC(gene); findall(ERC.i .== gene .|| ERC.j .== gene);end
-idx = map(indexInERC,gene_table.gene)
-gene_table.sig_ints = [length(union(findall(sig_ERC.i.==x),findall(sig_ERC.j.==x))) for x in gene_table.gene]
-gene_table.mean_r = [mean(ERC.r[idx[i]]) for i in 1:length(idx)]
-gene_table.mean_fERC = [mean(ERC.fERC[idx[i]]) for i in 1:length(idx)]
-gene_table.mean_shared = [mean(ERC.n_edges[idx[i]]) for i in 1:length(idx)]
-CSV.write(data_dir*focal*"_annotated_gene_table.csv",gene_table)
+#Annotate the genes based on degree in overall network
+
+agg_i = DataFrames.combine(groupby(sig_ERC, :i),
+    nrow   => :n
+)
+rename!(agg_i,:i=>:gene)
+agg_j = DataFrames.combine(groupby(sig_ERC, :j),
+    nrow   => :n
+)
+rename!(agg_j,:j=>:gene)
+aggregated = DataFrames.combine(groupby(vcat(agg_i, agg_j), :gene),
+    :n         => sum => :sig_ints
+)
+gene_table =leftjoin(gene_table,aggregated,on=:gene)
+
+#And degree in residual network
+agg_i = DataFrames.combine(groupby(sig_rfERC, :i),
+    nrow   => :n
+)
+rename!(agg_i,:i=>:gene)
+agg_j = DataFrames.combine(groupby(sig_rfERC, :j),
+    nrow   => :n
+)
+rename!(agg_j,:j=>:gene)
+aggregated = DataFrames.combine(groupby(vcat(agg_i, agg_j), :gene),
+    :n         => sum => :sig_res
+)
+gene_table =leftjoin(gene_table,aggregated,on=:gene)
+CSV.write(data_dir*focal*"/annotated_gene_table.csv",gene_table)
 ```
 
 Now we generate some basic summary plots for the data:
 
 ```{julia}
 #| label: fig1
-ERC = DataFrame(Arrow.Table(data_dir*focal*"_ERC_annotated.arrow"))
+#pre-load data that should be all you need for the next two figures.
+using Arrow, DataFrames, CSV
+ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC_annotated.arrow"))
+simERC = DataFrame(Arrow.Table("data/dipterans/D_melanogaster/simulated/ERC.arrow"))
+simERC = simERC[findall(completecases(simERC)),:]
+gene_table = CSV.read("data/dipterans/D_melanogaster/annotated_gene_table.csv",DataFrame)
 
-using CairoMakie, LaTeXStrings, GLM
+using CairoMakie, LaTeXStrings, MixedModels, Effects
 include(srcdir("Plot_utilities.jl"))
-isdir(data_dir*"plots") || mkdir(data_dir*"plots")
-plot_prefix=data_dir*"plots/"*focal*"_"
+plot_prefix=data_dir*focal*"/plots/"
+isdir(plot_prefix) || mkdir(plot_prefix)
 
-#Panel A: Histograms of fERC for three distributions
-fig1 = Figure(size=(800,800))
-ax1 = Axis(fig1[1,1],
-    xlabel="fERC",
+fig1 = Figure(size=(800,800));
+#Panel A: Histograms of fERC for simulation vs observed
+panel_a = fig1[1,1] = GridLayout();
+ax1 = Axis(panel_a[1,1],
+    xlabel=L"fERC",
     ylabel="Frequency",
     xgridvisible=false,
     ygridvisible=false)
 
-#hist!(ax1,ERC_sims.fERC,bins=100,
-       label="Positive Simulations",normalization=:pdf,
+hist!(ax1,simERC.fERC,bins=100,
+       label="Null Simulations",normalization=:pdf,
        strokecolor=:purple,color=(:purple,0.5))
-
-#hist!(ax1,ERC_null.fERC,bins=100,
-       label="Null Expectation",normalization=:pdf,
-       strokecolor=:orange,color=(:orange,0.5))
 
 hist!(ax1,ERC.fERC[isfinite.(ERC.fERC)],bins=200,
     label="fERC",normalization=:pdf,
     strokecolor=:blue,color=(:blue,0.5))
 
-hist!(ax1,ERC.rfERC[isfinite.(ERC.rfERC)],bins=200,
-    label="rfERC",normalization=:pdf,
-       strokecolor=:orange,color=(:orange,0.5))
-#vlines!(ax1,quantile(ERC_null.fERC,[0.95]),color=:orange)
-#vlines!(ax1,quantile(ERC_sims.fERC,[0.95]),color=:purple)
+vlines!(ax1,quantile(simERC.fERC,[0.95]),color=:purple)
 
 xlims!(ax1,(-5,15))
 
-
 axislegend(ax1,merge=true,unique=true)
 
-ax2 = Axis(fig1[1,2],xgridvisible=false,ygridvisible=false,ylabel="fERC",xlabel="Shared Edges")
+panel_b = fig1[1,2] = GridLayout();
+ax2 = Axis(panel_b[1,1],xgridvisible=false,ygridvisible=false,ylabel=L"fERC",xlabel="Shared Edges")
 
 hm1 = hexbin!(ax2,ERC.n_edges[isfinite.(ERC.fERC)],ERC.fERC[isfinite.(ERC.fERC)],
     colormap=[Makie.to_color(:transparent);Makie.to_colormap(:viridis)],
     colorscale=Makie.pseudolog10,
     bins=(50,50),
     threshold=2)
-lm_b = lm(@formula(fERC~n_edges),ERC[isfinite.(ERC.fERC),[:fERC,:n_edges]])
-xs = range(extrema(ERC.n_edges[isfinite.(ERC.fERC)])...,length=200)
-ys = predict(lm_b,DataFrame(n_edges=collect(xs)))
-lines!(ax2,xs,ys,linewidth=6,color=:white)
-lines!(ax2,xs,ys,linewidth=3,color=:black)
 
-
-
-ax3 = Axis(fig1[1,3],xgridvisible=false,ygridvisible=false,ylabel="rfERC",xlabel="Shared Edges")
-
-hm2 = hexbin!(ax3,ERC.n_edges,ERC.rfERC,
-    colormap=[Makie.to_color(:transparent);Makie.to_colormap(:viridis)],
-    colorscale=Makie.pseudolog10,
-    bins=(50,50),
-    threshold=2)
-lm_b = lm(@formula(rfERC~n_edges),ERC)
-xs = range(extrema(ERC.n_edges[isfinite.(ERC.fERC)])...,length=200)
-ys = predict(lm_b,DataFrame(n_edges=collect(xs)))
-lines!(ax3,xs,ys,linewidth=6,color=:white)
-lines!(ax3,xs,ys,linewidth=3,color=:black)
-
-
-Colorbar(fig1[1,2][1,2],hm,tic ks=[10,100,1000,10000,100000,1000000])
-
-Colorbar(fig1[1,3][1,2],hm,ticks=[10,100,1000,10000,100000,1000000])
-
-ax3 = Axis(fig1[2,1],yticks=([0.25,0.5],["",""]),xlabel="fERC",ylabel="Pair on _ chromosomes")
-
-sferc = [ERC.fERC[findall(ERC.same_chr.=="same" .&& isfinite.(ERC.fERC))],ERC.fERC[findall(ERC.same_chr.=="different" .&& isfinite.(ERC.fERC))]]
-for i in 1:2
-    d = density!(ax3,sferc[i],offset=i./4,color=:x,colormap=:viridis,colorrange=[-5,15],label=["Same","Different"][i],
-    strokecolor=:black,strokewidth=1)
-    translate!(d,0,0,-0.1i)
+#The mixed model is gigantic and takes a whiloale. To avoid re-running for every case, we save the outputs to a file that gets re-opened as figures get generated. No checking for if the models are stale (e.g. using old results), so re-run manually as needed.
+using JLD2
+model_file = joinpath(data_dir*focal*"/model_outputs.jld2")
+if isfile(model_file)
+    lm_edges, lm_simple, eff_edges = try
+        jldopen(model_file) do file
+            file["lm_edges"], file["lm_simple"] ,file["eff_edges"]
+        end
+    catch
+        println("Couldn't load models, recalculating")
+        nothing, nothing, nothing
+    end
 end
-xlims!(ax3,(-5,15))
-annotation!(ax3,[(1,1/4),(1,1/2)],text=["Same","Different"],
-    textcolor=:white,
-    fontsize=20)
+if isnothing(lm_edges)
+    subview = @view ERC[isfinite.(ERC.fERC),[:fERC,:n_edges,:i,:j]]
+    lm_edges = lmm(@formula(fERC~n_edges+(1|i)+(1|j)),subview)
+    design = Dict(:n_edges=>range(extrema(ERC.n_edges)[1],extrema(ERC.n_edges)[2],length=20))
+    eff_edges = effects(design,lm_edges)
+    #Calculating the marginal r^2 to annotate the line. Slightly annoying, but haven't come up with a better approach.
+    lm_simple = lmm(@formula(fERC~(1|i)+(1|j)),subview)
+    if isfile(data_dir*focal*"/model_outputs.jld2")
+        jldopen(data_dir*focal*"/model_outputs.jld2","a+") do file
+            file["lm_edges"] = lm_edges
+            file["lm_simple"] = lm_simple
+            file["eff_edges"] = eff_edges
+        end
+    else
+        jldsave(data_dir*focal*"/model_outputs.jld2";lm_edges,lm_simple,eff_edges)
+    end
+end
 
-sub_ERC = findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.rfERC))
+band!(ax2,eff_edges.n_edges,eff_edges.lower,eff_edges.upper,color=:white) #The error bars are so small they are practically invisible. Kept here for posterity/any datasets where that does not end up being the case. 
+lines!(ax2,eff_edges.n_edges,eff_edges.fERC,color=:black)
 
-ax4,hm = hexbin(fig1[2,2],ERC.dist[sub_ERC],ERC.rfERC[sub_ERC],
+#Add an hline labeling cut-off in simulation approach
+hlines!(ax2,quantile(simERC.fERC,[0.95]),color=:purple,linestyle=:dash)
+
+#Add an annotation labeling the pseud-R^2
+pseudo_r2_edges = 1-deviance(lm_edges)/deviance(lm_simple)
+pseudo_r2_display = string(round(pseudo_r2_edges,digits=3))
+text!(ax2,[Point(60,0)],text=[L"pseudo-$R^2$ = %$pseudo_r2_display"])
+    
+Colorbar(panel_b[1,2],hm1,ticks=[10,100,1000,10000,100000,1000000],label="Count")
+colgap!(panel_b,0)
+
+panel_c = fig1[2,1] = GridLayout()
+
+if isfile(data_dir*focal*"/model_outputs.jld2")
+    lm_chrs, lm_dist, eff_chrs, eff_dist = try
+        jldopen(model_file) do file
+            file["lm_chrs"], file["lm_dist"] ,file["eff_chrs"],file["eff_dist"]
+        end
+    catch
+        println("Couldn't load models, recalculating")
+        nothing, nothing, nothing, nothing
+    end
+end
+if isnothing(lm_chrs)
+    subview = @view ERC[isfinite.(ERC.fERC),[:fERC,:same_chr,:i,:j]];
+    #Lmm for effect of chromosome on mean fERC
+    lm_chrs = lmm(@formula(fERC~same_chr+(1|i)+(1|j)),subview)
+    design = Dict(:n_edges=>["same","different"])
+    eff_chrs = effects(design,lm_chrs)
+    #LMM for effect of distance along chromosome on fERC
+    subview = @view ERC[isfinite.(ERC.fERC) .&& ERC.same_chr .=="same",[:fERC,:dist,:i,:j]];
+    lm_dist = lmm(@formula(fERC~dist+(1|i)+(1|j)),subview)
+    design = Dict(:dist=>range(extrema(subview.dist)...,length=100))
+    eff_dist = effects(design,lm_dist)
+    if isfile(data_dir*focal*"/model_outputs.jld2")
+        jldopen(data_dir*focal*"/model_outputs.jld2","a+") do file
+                file["lm_chrs"] = lm_chrs
+                file["lm_dist"] = lm_dist
+                file["eff_chrs"] = eff_chrs
+                file["eff_dist"] = eff_dist
+        end
+    else
+        jldsave(data_dir*focal*"/model_outputs.jld2";lm_chrs,lm_dist,eff_chrs,eff_dist)
+    end
+end
+
+
+ax4 = Axis(panel_c[1,1],
+    xlabel="",
+    ylabel="Pair on ___ chromosome",
+    ygridvisible=false,
+    yticks=([0.25,0.5],["same","different"] ),
+    xticks=([-3,0,3],["","",""]));
+
+for i in reverse(1:2)
+    ds = density!(ax4,ERC.fERC[findall(ERC.same_chr .== ["same","different"][i])],offset=i/4,color=:x,colormap=:vik,colorrange=(-6,6),strokewidth=1,strokecolor=:black,alpha=0.75)
+    rangebars!(ax4,[i/4+0.125],[eff_chr.lower[i]],[eff_chr.upper[i]],direction=:x,whiskerwidth=10,color=:black)
+    scatter!(ax4,eff_chr.rfERC[i],i/4+0.125,marker=:diamond,color=:black)
+    Colorbar(panel_c[2,1],ds,label=L"rfERC",vertical=false,flipaxis=false)
+end
+
+bracket!(ax4,Point(0.1,0.375),Point(0.1,0.625),text=L"p<1e^{-99}",offset=5,textoffset=30,orientation=:down,rotation=0,style=:square)
+
+xlims!(ax4,-6,6)
+rowgap!(panel_a,0)
+
+sub_ERC = @view ERC[findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.rfERC)),[:dist,:fERC]]
+panel_d = fig[2,2] = GridLayout()
+ax4,hm = hexbin(panel_d[1,1],sub_ERC.dist,sub_ERC.fERC
            colorscale=Makie.pseudolog10,
            bins=(50,50),
            axis=(; xlabel="Pair Distance (bp)",
-                  ylabel="fERC Score",
+                  ylabel=L"fERC Score",
                   xscale=Makie.pseudolog10,
                   xticks=([0,10,1000,100000,10000000],[L"0",L"10",L"10^3",L"10^5",L"10^7"]),
                   xgridvisible=false,ygridvisible=false))
-Colorbar(fig1[2,2][1,2],hm,ticks=[10,100,1000,10000,100000,1000000])
+Colorbar(fig1[2,2][1,2],hm,ticks=([10,100,1000,10000,100000,1000000],[L"10",L"10^2",L"10^3",L"10^4",L"10^5",L"10^6"]))
 
-lm_1 = lm(@formula(fERC~dist),ERC[sub_ERC,[:fERC,:dist]])
-xs = range(extrema(ERC.dist[sub_ERC])...,length=200)
-ys = predict(lm_1,DataFrame(dist=collect(xs)))
-lines!(ax4,xs,ys,linewidth=6,color=:white)
-lines!(ax4,xs,ys,linewidth=3,color=:black)
-
+band!(ax4,eff_dist.dist,eff_dist.lower,eff_dist.upper,color=:white)
+lines!(ax4,eff_dist.dist,eff_dist.fERC,color=:black)
 
 for (label,layout) in zip(["A","B","C","D"],[fig1[1,1],fig1[1,2],fig1[2,1],fig1[2,2]])
     Label(layout[1,1,TopLeft()],label,
@@ -534,7 +662,7 @@ save(plot_prefix*"fig2.pdf",fig2)
 
 ## Sxl specific interactions
 
-As a "model" gene we look at Sxl, which is the sex determiner in _D. melanogaster_. The figures here just summarize the statistics for Sxl compared to the rest of the genome.
+As a "model" gene we look at Sxl, which is the sex determiner in *D. melanogaster*. The figures here just summarize the statistics for Sxl compared to the rest of the genome.
 
 ```{julia}
 

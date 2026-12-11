@@ -169,9 +169,24 @@ end
 
 
 function make_bittrees(species_tree::RootedTree,trees::Vector{String},filepath)
+        println("Generating"*@green(string(length(trees)))*" bittrees and index." )
         @assert length(getleafnames(species_tree))<129
         tip_idx = build_species_index([species_tree])
-        bittrees = @showprogress [to_bittree(read_tree(t),tip_idx) for t in trees]
+        bittrees = @showprogress desc="Converting Bittrees" [to_bittree(read_tree(t),tip_idx) for t in trees]
+        species_bittree = to_bittree(species_tree,tip_idx)    
+        jldsave(filepath;tip_idx,bittrees,species_bittree)
+        return bittrees, species_bittree, tip_idx
+end
+
+"""
+    function make_bittrees(species_tree,trees::Vector{RootedTree})
+
+"""
+function make_bittrees(species_tree::RootedTree,trees::Vector{RootedTree},filepath)
+        println("Generating"*@green(string(length(trees)))*" bittrees and index." )
+        @assert length(getleafnames(species_tree))<129
+        tip_idx = build_species_index([species_tree])
+        bittrees = @showprogress desc="Converting Bittrees" [to_bittree(t,tip_idx) for t in trees]
         species_bittree = to_bittree(species_tree,tip_idx)    
         jldsave(filepath;tip_idx,bittrees,species_bittree)
         return bittrees, species_bittree, tip_idx
@@ -181,12 +196,16 @@ end
     runERC_files(trees,species_tree) → DataFrame{[i,j,branches,cor,p-value]}
 Calculate a set of ERC values given a list of gene trees `trees` and a species tree `species_tree`. Returns DataFrame object with five columns. 
 """
-function runERC_files(trees::Vector{String},species_tree::RootedTree,out_path::AbstractString;cutoff=5,min_shared=3,min_edges=4,clades::Vector{String}=[""],clade_labels::Vector{String}=["all"],chunk_size=50_000)
+function runERC(trees,species_tree::RootedTree,out_path::AbstractString;cutoff=5,min_shared=3,min_edges=4,clades::Vector{String}=[""],clade_labels::Vector{String}=["all"],chunk_size=50_000)
     tprint("{blue}fERC score calculation:{/blue}")
     println("Using "*string(Threads.nthreads())*" threads.")
     num_comp = binomial(length(trees),2)
     println("Will be performing "*@green(string(num_comp))*" comparisons.")
-    gene_names = replace.(basename.(trees),".treefile"=>"")
+    gene_names = if typeof(trees) == Vector{String}
+        replace.(basename.(trees),".treefile"=>"")
+    else
+        string.(1:length(trees))
+    end
     n_trees = length(trees)
     pairs = [(i, j) for i in 1:(n_trees - 1) for j in (i + 1):n_trees]
     isdir(out_path) || mkdir(out_path)
@@ -290,36 +309,6 @@ function runERC_files(trees::Vector{String},species_tree::RootedTree,out_path::A
         end
     end
     return out_path
-end
-
-
-"""
-    runERC_collection(trees,species_tree::Phylo;cutoff=5) -> DataTable[i,j,edges_kept,r2,pval]
-calculates ERC values using the `calculate_ERC` function for all pairs of trees in the trees object.
-"""
-function runERC_collection(trees::Vector{RootedTree},species_tree::RootedTree;cutoff=5,min_shared=3)
-    tprint("{blue}fERC score calculation:{/blue}")
-    println("Using "*string(Threads.nthreads())*" threads.")
-    num_comp = binomial(length(trees),2)
-    println("Will be performing "*@green(string(num_comp))*" comparisons.")
-    num_comp = binomial(length(trees),2)
-    total = collect(1:num_comp)
-    local ERC_res=DataFrame(missings(Float64,num_comp,7),[:i,:j,:n_edges,:r,:fERC,:pval,:shared_tips])
-    ERC_res.i = reduce(vcat,[repeat([x],inner=length(trees)-x) for x in 1:length(trees)])
-    ERC_res.j = reduce(vcat,[collect(x:length(trees)) for x in 2:length(trees)])
-    p = Progress(num_comp,desc="Calculating ERC scores:",showspeed=true)
-    @floop ThreadedEx() for index in total
-        i = ERC_res.i[index]
-        j = ERC_res.j[index]
-        try
-            ERC_res[index,:] = calculate_ERC(i,j,trees[i],trees[j],species_tree;cutoff=cutoff,min_shared=min_shared)
-        catch
-            #If this happens - something went wrong! Worth thinking about returning something other than missing to identify these cases
-            ERC_res[index,:] = Dict(:i => i,:j => j,:n_edges =>missing,:r => missing,:fERC=>missing,:pval =>missing,:shared_tips=>missing)
-        end
-        next!(p)
-    end
-    return(ERC_res) 
 end
 
 
