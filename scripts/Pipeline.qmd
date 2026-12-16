@@ -256,13 +256,12 @@ There are two approaches to a "significant" edge. First, we can simulate a bunch
 using MultipleTesting, StatsBase
 include(srcdir("ERC_simulations.jl"))
 
-simulated_trees = simulate_tree_set(species_tree,1,5000,Int(median(ERC.shared_tips)),Int(maximum(ERC.shared_tips)),focal)
+simulated_trees = simulate_tree_set(species_tree,1,10000,Int(median(ERC.shared_tips)),Int(maximum(ERC.shared_tips)),focal)
 #Place simulated data in subfolder
 runERC(simulated_trees,species_tree,data_dir*focal*"/simulated/")
-simERC = DataFrame(Arrow.Table(data_dir*focal*"/simulated/ERC.arrow"))
-simERC = simERC[findall(completecases(simERC)),:]
-disallowmissing!(simERC)
-null_cdf = ecdf(simERC.fERC)
+simERC = Arrow.Table(data_dir*focal*"/simulated/ERC.arrow")[:fERC]
+simERC = collect(skipmissing(simERC))
+null_cdf = ecdf(simERC)
 ERC.null_quant = null_cdf.(ERC.fERC)
 
 #And add adjusted pvals to the regular data while we are at it
@@ -306,7 +305,7 @@ CSV.write(data_dir*focal*"/sig_rferc_ints.csv",sig_rfERC)
 We start by looking at the broad set of ERC scores. How do they compare to some potential theoretical nulls, and do they map to any interesting gene features?
 
 ```{julia}
-gene_table = CSV.read(data_dir*focal*"/gene_table.csv",DataFrame)
+#gene_table = CSV.read(data_dir*focal*"/gene_table.csv",DataFrame)
 using Arrow
 ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC.arrow"))
 
@@ -372,14 +371,15 @@ Now we generate some basic summary plots for the data:
 #pre-load data that should be all you need for the next two figures.
 using Arrow, DataFrames, CSV
 ERC = DataFrame(Arrow.Table(data_dir*focal*"/ERC_annotated.arrow"))
-simERC = DataFrame(Arrow.Table("data/dipterans/D_melanogaster/simulated/ERC.arrow"))
-simERC = simERC[findall(completecases(simERC)),:]
+simERC = Arrow.Table("data/dipterans/D_melanogaster/simulated/ERC.arrow")[:fERC]
+simERC = collect(skipmissing(simERC))
 gene_table = CSV.read("data/dipterans/D_melanogaster/annotated_gene_table.csv",DataFrame)
 
 using CairoMakie, LaTeXStrings, MixedModels, Effects
 include(srcdir("Plot_utilities.jl"))
 plot_prefix=data_dir*focal*"/plots/"
 isdir(plot_prefix) || mkdir(plot_prefix)
+ziss1 = cgrad(["#3B9AB2FF", "#78B7C5FF", "#EBCC2AFF", "#E1AF00FF", "#F21A00FF"])
 
 fig1 = Figure(size=(800,800));
 #Panel A: Histograms of fERC for simulation vs observed
@@ -390,7 +390,7 @@ ax1 = Axis(panel_a[1,1],
     xgridvisible=false,
     ygridvisible=false)
 
-hist!(ax1,simERC.fERC,bins=100,
+hist!(ax1,simERC,bins=100,
        label="Null Simulations",normalization=:pdf,
        strokecolor=:purple,color=(:purple,0.5))
 
@@ -398,7 +398,7 @@ hist!(ax1,ERC.fERC[isfinite.(ERC.fERC)],bins=200,
     label="fERC",normalization=:pdf,
     strokecolor=:blue,color=(:blue,0.5))
 
-vlines!(ax1,quantile(simERC.fERC,[0.95]),color=:purple)
+vlines!(ax1,quantile(simERC,[0.95]),color=:purple)
 
 xlims!(ax1,(-5,15))
 
@@ -417,30 +417,34 @@ hm1 = hexbin!(ax2,ERC.n_edges[isfinite.(ERC.fERC)],ERC.fERC[isfinite.(ERC.fERC)]
 using JLD2
 model_file = joinpath(data_dir*focal*"/model_outputs.jld2")
 if isfile(model_file)
-    lm_edges, lm_simple, eff_edges = try
+    pr2_edges, deviance_simple, eff_edges = try
         jldopen(model_file) do file
-            file["lm_edges"], file["lm_simple"] ,file["eff_edges"]
+            file["pr2_edges"], file["deviance_simple"] ,file["eff_edges"]
         end
     catch
         println("Couldn't load models, recalculating")
         nothing, nothing, nothing
     end
 end
-if isnothing(lm_edges)
+if isnothing(eff_edges)
     subview = @view ERC[isfinite.(ERC.fERC),[:fERC,:n_edges,:i,:j]]
     lm_edges = lmm(@formula(fERC~n_edges+(1|i)+(1|j)),subview)
     design = Dict(:n_edges=>range(extrema(ERC.n_edges)[1],extrema(ERC.n_edges)[2],length=20))
     eff_edges = effects(design,lm_edges)
     #Calculating the marginal r^2 to annotate the line. Slightly annoying, but haven't come up with a better approach.
     lm_simple = lmm(@formula(fERC~(1|i)+(1|j)),subview)
+    deviance_simple = deviance(lm_simple)
+    pr2_edges = 1-deviance(lm_edges)/deviance_simple
     if isfile(data_dir*focal*"/model_outputs.jld2")
         jldopen(data_dir*focal*"/model_outputs.jld2","a+") do file
             file["lm_edges"] = lm_edges
             file["lm_simple"] = lm_simple
             file["eff_edges"] = eff_edges
+            file["deviance_simple"] = deviance_simple
+            file["pr2_edges"] = pr2_edges
         end
     else
-        jldsave(data_dir*focal*"/model_outputs.jld2";lm_edges,lm_simple,eff_edges)
+        jldsave(data_dir*focal*"/model_outputs.jld2";lm_edges,lm_simple,eff_edges,pr2_edges,deviance_simple)
     end
 end
 
@@ -448,11 +452,10 @@ band!(ax2,eff_edges.n_edges,eff_edges.lower,eff_edges.upper,color=:white) #The e
 lines!(ax2,eff_edges.n_edges,eff_edges.fERC,color=:black)
 
 #Add an hline labeling cut-off in simulation approach
-hlines!(ax2,quantile(simERC.fERC,[0.95]),color=:purple,linestyle=:dash)
+hlines!(ax2,quantile(simERC,[0.95]),color=:purple,linestyle=:dash)
 
 #Add an annotation labeling the pseud-R^2
-pseudo_r2_edges = 1-deviance(lm_edges)/deviance(lm_simple)
-pseudo_r2_display = string(round(pseudo_r2_edges,digits=3))
+pseudo_r2_display = string(round(pr2_edges,digits=3))
 text!(ax2,[Point(60,0)],text=[L"pseudo-$R^2$ = %$pseudo_r2_display"])
     
 Colorbar(panel_b[1,2],hm1,ticks=[10,100,1000,10000,100000,1000000],label="Count")
@@ -461,16 +464,16 @@ colgap!(panel_b,0)
 panel_c = fig1[2,1] = GridLayout()
 
 if isfile(data_dir*focal*"/model_outputs.jld2")
-    lm_chrs, lm_dist, eff_chrs, eff_dist = try
+    pr2_chrs, pr2_dist, eff_chrs, eff_dist = try
         jldopen(model_file) do file
-            file["lm_chrs"], file["lm_dist"] ,file["eff_chrs"],file["eff_dist"]
+            file["pr2_chrs"], file["pr2_dist"] ,file["eff_chrs"],file["eff_dist"]
         end
     catch
-        println("Couldn't load models, recalculating")
+        println("Couldn't load model results, recalculating")
         nothing, nothing, nothing, nothing
     end
 end
-if isnothing(lm_chrs)
+if isnothing(eff_chrs)
     subview = @view ERC[isfinite.(ERC.fERC),[:fERC,:same_chr,:i,:j]];
     #Lmm for effect of chromosome on mean fERC
     lm_chrs = lmm(@formula(fERC~same_chr+(1|i)+(1|j)),subview)
@@ -481,16 +484,22 @@ if isnothing(lm_chrs)
     lm_dist = lmm(@formula(fERC~dist+(1|i)+(1|j)),subview)
     design = Dict(:dist=>range(extrema(subview.dist)...,length=100))
     eff_dist = effects(design,lm_dist)
+    pr2_chrs = 1-deviance(lm_chrs)/deviance_simple
+    pr2_dist = 1-deviance(lm_dist)/deviance_simple
     if isfile(data_dir*focal*"/model_outputs.jld2")
         jldopen(data_dir*focal*"/model_outputs.jld2","a+") do file
                 file["lm_chrs"] = lm_chrs
                 file["lm_dist"] = lm_dist
                 file["eff_chrs"] = eff_chrs
                 file["eff_dist"] = eff_dist
+                file["pr2_chrs"] = pr2_chrs
+                file["pr2_dist"] = pr2_dist
         end
     else
         jldsave(data_dir*focal*"/model_outputs.jld2";lm_chrs,lm_dist,eff_chrs,eff_dist)
     end
+    lm_dist = nothing
+    lm_chrs = nothing
 end
 
 
@@ -502,33 +511,38 @@ ax4 = Axis(panel_c[1,1],
     xticks=([-3,0,3],["","",""]));
 
 for i in reverse(1:2)
-    ds = density!(ax4,ERC.fERC[findall(ERC.same_chr .== ["same","different"][i])],offset=i/4,color=:x,colormap=:vik,colorrange=(-6,6),strokewidth=1,strokecolor=:black,alpha=0.75)
-    rangebars!(ax4,[i/4+0.125],[eff_chr.lower[i]],[eff_chr.upper[i]],direction=:x,whiskerwidth=10,color=:black)
-    scatter!(ax4,eff_chr.rfERC[i],i/4+0.125,marker=:diamond,color=:black)
-    Colorbar(panel_c[2,1],ds,label=L"rfERC",vertical=false,flipaxis=false)
+    ds = density!(ax4,ERC.fERC[findall(ERC.same_chr .== ["same","different"][i])],offset=i/4,color=:x,colormap=ziss1,colorrange=(-6,6),strokewidth=1,strokecolor=:black,alpha=0.75)
+    rangebars!(ax4,[i/4+0.125],[eff_chrs.lower[i]],[eff_chrs.upper[i]],direction=:x,whiskerwidth=10,color=:black)
+    scatter!(ax4,eff_chrs.fERC[i],i/4+0.125,marker=:diamond,color=:black)
+    Colorbar(panel_c[2,1],ds,label=L"fERC",vertical=false,flipaxis=false)
 end
 
-bracket!(ax4,Point(0.1,0.375),Point(0.1,0.625),text=L"p<1e^{-99}",offset=5,textoffset=30,orientation=:down,rotation=0,style=:square)
+bracket!(ax4,Point(median(ERC.fERC),0.375),Point(median(ERC.fERC),0.625),text=L"p<1e^{-99}",offset=5,textoffset=30,orientation=:down,rotation=0,style=:square)
 
 xlims!(ax4,-6,6)
 rowgap!(panel_a,0)
 
-sub_ERC = @view ERC[findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.rfERC)),[:dist,:fERC]]
-panel_d = fig[2,2] = GridLayout()
-ax4,hm = hexbin(panel_d[1,1],sub_ERC.dist,sub_ERC.fERC
+sub_ERC = @view ERC[findall((!ismissing).(ERC.dist) .&& isfinite.(ERC.fERC)),[:dist,:fERC]]
+panel_d = fig1[2,2] = GridLayout()
+ax5,hm = hexbin(panel_d[1,1],sub_ERC.dist,sub_ERC.fERC,
            colorscale=Makie.pseudolog10,
            bins=(50,50),
            axis=(; xlabel="Pair Distance (bp)",
                   ylabel=L"fERC Score",
                   xscale=Makie.pseudolog10,
                   xticks=([0,10,1000,100000,10000000],[L"0",L"10",L"10^3",L"10^5",L"10^7"]),
-                  xgridvisible=false,ygridvisible=false))
-Colorbar(fig1[2,2][1,2],hm,ticks=([10,100,1000,10000,100000,1000000],[L"10",L"10^2",L"10^3",L"10^4",L"10^5",L"10^6"]))
+                  xgridvisible=false,ygridvisible=false)
+                  )
 
-band!(ax4,eff_dist.dist,eff_dist.lower,eff_dist.upper,color=:white)
-lines!(ax4,eff_dist.dist,eff_dist.fERC,color=:black)
+Colorbar(panel_d[1,2],hm,ticks=([10,100,1000,10000,100000,1000000],[L"10",L"10^2",L"10^3",L"10^4",L"10^5",L"10^6"]))
 
-for (label,layout) in zip(["A","B","C","D"],[fig1[1,1],fig1[1,2],fig1[2,1],fig1[2,2]])
+band!(ax5,eff_dist.dist,eff_dist.lower,eff_dist.upper,color=:white)
+lines!(ax5,eff_dist.dist,eff_dist.fERC,color=:black)
+
+pseudo_r2_display = string(round(pr2_dist,digits=3))
+text!(ax5,[Point(10^3,2)],text=[L"pseudo-$R^2$ = %$pseudo_r2_display"])
+
+for (label,layout) in zip(["A","B","C","D"],[panel_a,panel_b,panel_c,panel_d])
     Label(layout[1,1,TopLeft()],label,
         fontsize=26,
         font=:bold,
@@ -546,17 +560,19 @@ Julia has no good backend for this (well, neither does R), but I want to plot ea
 Need to have the order of genes consistent between x and y, while accounting for different chromosomes. We'll make dummy X and Y coords here, with the order: 2L,2R,3L,3R,4,X,Y,MT
 
 ```{julia}
-
 #Pre-compute a bunch of locations/bins
 pos_i = (ERC.pos_i_1 .+ ERC.pos_i_2)./2
 pos_j = (ERC.pos_j_1 .+ ERC.pos_j_2)./2
 
 
-chr_order = ["2L","2R","3L","3R","4","X","Y","mitochondrion_genome"]
-chr_lengths = [23312347,25254477,28012551,32067996,1271129,23107330,3666928]
-chr_lines = [sum(chr_lengths[1:x]) for x in 1:7]
-chr_label_pos = vcat(chr_lengths[1]/2,[chr_lengths[i]/2+chr_lines[i-1] for i in 2:7])
-chr_ticks = (chr_label_pos,chr_order[1:7])
+chr_order = ["2L","2R","3L","3R","4","X","Y","MT"]
+chr_lengths = [23312347,25254477,28012551,32067996,1271129,23107330,3666928,19517]
+chr_lines = [sum(chr_lengths[1:x]) for x in 1:8]
+chr_label_pos = vcat(chr_lengths[1]/2,[chr_lengths[i]/2+chr_lines[i-1] for i in 2:8])
+#readjust Y and MT since they bunch up
+chr_label_pos[7] = chr_label_pos[7]-100000
+chr_ticks = (chr_label_pos,chr_order[1:8])
+
 
 pos_i = chr_order_pos(pos_i,ERC.chr_i,chr_order,chr_lengths)
 pos_j = chr_order_pos(pos_j,ERC.chr_j,chr_order,chr_lengths)
@@ -566,29 +582,55 @@ pos_j = chr_order_pos(pos_j,ERC.chr_j,chr_order,chr_lengths)
 pos_map1= [minimum([pos_i[x],pos_j[x]]) for x in 1:length(pos_i)]
 pos_map2= [maximum([pos_i[x],pos_j[x]]) for x in 1:length(pos_i)]
 
-#We don't actually want to plot 80 million points, so we'll make use the AggMean function
-points = [Point3f(pos_map1[x],pos_map2[x],ERC.fERC[x]) for x in 1:length(pos_map1)]
-
-#Now locations of significant interactions
-pos_i = (sig_ERC.pos_i_1 .+ sig_ERC.pos_i_2)./2
-pos_j = (sig_ERC.pos_j_1 .+ sig_ERC.pos_j_2)./2
-
-pos_i = chr_order_pos(pos_i,sig_ERC.chr_i,chr_order,chr_lengths)
-pos_j = chr_order_pos(pos_j,sig_ERC.chr_j,chr_order,chr_lengths)
-
-#Only plot lower triangle
-pos_map2= [minimum([pos_i[x],pos_j[x]]) for x in 1:length(pos_i)]
-pos_map1= [maximum([pos_i[x],pos_j[x]]) for x in 1:length(pos_i)]
-sig_points = [Point2f(pos_map1[x],pos_map2[x]) for x in 1:length(pos_map1)]
-
+#We don't actually want to plot 80 million points, so we'll make use the AggMean function. But it wants points in this format...
+points_ferc = [Point3f(pos_map1[x],pos_map2[x],ERC.fERC[x]) for x in 1:length(pos_map1)];
+points_rferc = [Point3f(pos_map2[x],pos_map1[x],ERC.rfERC[x]) for x in 1:length(pos_map1)];
 gene_pos = chr_order_pos((gene_table.pos_1.+gene_table.pos_2)./2,gene_table.chr,chr_order,chr_lengths)
 
+#And chromosome-wide summary
+ERC.chr_combo = [join(sort([x.chr_i,x.chr_j]),"-") for x in eachrow(ERC)]
+sum_table = DataFrames.combine(groupby(ERC,:chr_combo),
+    :fERC => mean => :mean_fERC,
+    :rfERC => mean => :mean_rfERC)
+
+sig_table_1 = DataFrames.combine(groupby(subset(ERC,[:null_quant,:pval_adj] => (n,p)-> n .> 0.95 .&& p .<0.05 ,skipmissing=true),:chr_combo),
+    nrow => :ferc_sig
+)
+sig_table_2 = DataFrames.combine(groupby(subset(ERC,:rpvals_adj => p -> p .<0.05 ,skipmissing=true),:chr_combo),
+    nrow => :rferc_sig
+)
+sum_table = leftjoin(leftjoin(sum_table,sig_table_1,on=:chr_combo),sig_table_2,on=:chr_combo)
+tmp = reduce(hcat,split.(sum_table.chr_combo,"-"))
+sum_table.chr1 = tmp[1,:]
+sum_table.chr2 = tmp[2,:]
+sum_table = sum_table[findall((!contains).(sum_table.chr_combo,"unmapped")),:]
+#Null expectation of significance
+p_ferc = length(findall(ERC.pval_adj .< 0.05 .&& ERC.null_quant .> 0.95))/binomial(size(gene_table,1),2)
+
+p_rferc = length(findall(ERC.rpvals_adj .< 0.05))/binomial(size(gene_table,1),2)
+
+function n_g(chr)
+    return(length(findall(gene_table.chr .== chr)))
+end
+
+sum_table.num_pairs = [x.chr1 == x.chr2 ? binomial(n_g(x.chr1),2) : n_g(x.chr1)*n_g(x.chr2) for x in eachrow(sum_table)]
+
+sum_table.exp_rferc = sum_table.num_pairs .*p_rferc
+sum_table.exp_ferc = sum_table.num_pairs .*p_ferc
+sum_table.ratio_ferc = sum_table.ferc_sig ./ sum_table.exp_ferc
+sum_table.ratio_rferc = sum_table.rferc_sig ./ sum_table.exp_rferc
+
+CSV.write(data_dir*focal*"/chr_summary.csv")
+```
+
+```{julia}
 # And the actual plotting
 
-fig2 = Figure(size=(800,800))
-sub_gene = findall(isfinite.(gene_table.mean_fERC))
+fig2 = Figure(size=(1200,800));
+sub_gene = findall(isfinite.(skipmissing(gene_table.mean_fERC)))
 #Mean gene fERC plot
-ax1 = Axis(fig2[2,1],xlabel=L"\overline{fERC}",ylabel="Position",
+panel_a = fig2[2,1] = GridLayout()
+ax1 = Axis(panel_a[1,1],xlabel=L"\overline{fERC}",ylabel="Position",
     yticks=chr_ticks,
     yticksize=0,
     yminorticks=chr_lines,
@@ -597,17 +639,22 @@ ax1 = Axis(fig2[2,1],xlabel=L"\overline{fERC}",ylabel="Position",
     yminorgridcolor=RGBAf(0,0,0,0.25),
     ygridcolor=RGBAf(0,0,0,0),
     limits =(nothing,nothing,0,maximum(chr_lines)))
-sc = scatter!(ax1,gene_table.mean_fERC[sub_gene],gene_pos[sub_gene],color=gene_table.mean_fERC[sub_gene],markersize=3)
+sc = scatter!(ax1,gene_table.mean_fERC[sub_gene],gene_pos[sub_gene],color=gene_table.mean_fERC[sub_gene],markersize=3,colormap=ziss1)
 
-loess1 = loess(gene_pos[sub_gene],gene_table.mean_fERC[sub_gene],span=0.1)
-xs=range(extrema(gene_pos)...;step=100000)
-ys = predict(loess1,xs)
-lines!(ax1,ys,xs,linewidth=6,color=:white)
-lines!(ax1,ys,xs,linewidth=3,color=:black)
-
+#per chromosome loess
+using Loess
+for c in chr_order[1:7]
+    chr_idx = findall(gene_table.chr .==c .&& (!ismissing).(gene_table.mean_fERC))
+    lc = loess(gene_pos[chr_idx],disallowmissing(gene_table.mean_fERC[chr_idx]),span=0.2)
+    xs = range(extrema(gene_pos[chr_idx])...;step=100000)
+    ys = predict(lc,xs)
+    lines!(ax1,ys,xs,linewidth=4,color=:white)
+    lines!(ax1,ys,xs,linewidth=2,color=:black)
+end
 
 #Genome-wide interaction plot
-ax2 = Axis(fig2[2,2],xlabel="",ylabel="", 
+panel_b = fig2[2,2] = GridLayout()
+ax2 = Axis(panel_b[1,1],xlabel="",ylabel="", 
     yticklabelsvisible=false,
     xticklabelsvisible=false,
     xminorticks=chr_lines,
@@ -624,13 +671,20 @@ ax2 = Axis(fig2[2,2],xlabel="",ylabel="",
     xgridcolor=RGBAf(0,0,0,0),
     limits=(0,maximum(chr_lines),0,maximum(chr_lines))
 )
-hm = datashader!(ax2,points,agg=Makie.AggMean(),operation=identity)
-Colorbar(fig2[1,2],hm,ticks=[-4,-2,-1,0,1,2,4,8,16],label=L"$\overline{fERC}$",vertical=false)
-sigs = datashader!(ax2,sig_points,colormap=[RGBAf(1,1,1,0),:purple])
-Colorbar(fig2[2,3],sigs,label="Significant Interactions")
+hm = datashader!(ax2,points_ferc,agg=Makie.AggMean(),operation=identity,colormap=ziss1,colorrange=[-6,6])
+Colorbar(fig2[1,2],hm,label=L"fERC",vertical=false)
+hm2 = datashader!(ax2,points_rferc,agg=Makie.AggMean(),operation=identity,colormap=:vik,colorrange=[-6,6])
+Colorbar(fig2[2,3],hm2,label=L"rfERC")
+vlines!(ax2,chr_lines,color=:grey60,linewidth=0.2)
+hlines!(ax2,chr_lines,color=:grey60,linewidth=0.2)
+colgap!(fig2.layout,2,0)
+rowsize!(fig2.layout,1,Auto(0.05))
+rowgap!(fig2.layout,0)
 
 #Significant interaction plot
-ax3 = Axis(fig2[3,2],xlabel="Position",ylabel="Significant\nInteractions",
+panel_c = fig2[3,2] = GridLayout()
+ax3 = Axis(panel_c[1,1],xlabel="Position",ylabel="Significant\nResidual\nInteractions",
+    ylabelrotation= pi/2,
     xticks=chr_ticks,
     xticksize=0,
     xminorticks=chr_lines,
@@ -642,18 +696,170 @@ ax3 = Axis(fig2[3,2],xlabel="Position",ylabel="Significant\nInteractions",
     yticks=[0,1,10,100,1000],
     limits =(0,maximum(chr_lines),nothing,nothing))
 
-scatter!(ax3,gene_pos,gene_table.sig_ints,color=gene_table.mean_fERC,markersize=2)
+scatter!(ax3,gene_pos[sub_gene],gene_table.sig_res[sub_gene],color=gene_table.mean_fERC[sub_gene],markersize=2,colormap=ziss1)
+for c in chr_order[1:7]
+    chr_idx = findall(gene_table.chr .==c .&& (!ismissing).(gene_table.sig_res))
+    lc = loess(gene_pos[chr_idx],disallowmissing(gene_table.sig_res[chr_idx]),span=0.2)
+    xs = range(extrema(gene_pos[chr_idx])...;step=100000)
+    ys = predict(lc,xs)
+    lines!(ax3,xs,ys,linewidth=4,color=:white)
+    lines!(ax3,xs,ys,linewidth=2,color=:black)
+end
 
-#Resize for emphasis on interaction plot
-rowsize!(fig2.layout,1,Auto(0.05))
-colsize!(fig2.layout,3,Auto(0.05))
-rowgap!(fig2.layout,1,0)
-colgap!(fig2.layout,2,0)
-rowsize!(fig2.layout,3,Auto(0.3))
-colsize!(fig2.layout,1,Auto(0.3))
-colgap!(fig2.layout,1,-45)
+#Set up last bit of layout
+panel_d = fig2[:,4][1,1] = GridLayout()
+colsize!(fig2.layout,1,Auto(0.2))
+rowsize!(fig2.layout,3,Auto(0.2))
+
 rowgap!(fig2.layout,2,-25)
+colgap!(fig2.layout,1,-45)
 
+#Panel showing mean chromosome-wide patterns
+
+ax4 = Axis(panel_d[2,1],
+    xlabel="Chromosome",
+    ylabel="Chromosome",
+    xticksize=0,
+    yticksize=0,
+    xgridvisible=false,
+    ygridvisible=false,
+    xticks=(collect(1:8) .+ 0.5,chr_order),
+    yticks=(collect(1:8) .+ 0.5,chr_order)
+    )
+
+
+sum_table.norm_rferc = (sum_table.mean_rfERC .+ 2)./4
+cmap2 = cgrad(:vik)[sum_table.norm_rferc]
+sum_table.norm_ferc = (sum_table.mean_fERC .+ 3)./6
+cmap = ziss1[sum_table.norm_ferc]
+for x in 1:8
+    c1 = chr_order[x]
+    for y in 1:8
+        c2 = chr_order[y]
+        if(x<y)
+            try
+                id = findfirst(sum_table.chr1.==c1 .&& sum_table.chr2 .==c2)
+                s=Rect(x,y,1,1)
+                poly!(ax4,s,color=cmap[id],strokecolor=:black,strokewidth=0.5)
+            catch
+                s=Rect(x,y,1,1)
+                poly!(ax4,s,color=:white,strokecolor=:black,strokewidth=0.5)
+            end
+        elseif(x>y)
+            try
+                id = findfirst(sum_table.chr2.==c1 .&& sum_table.chr1 .==c2)
+                s=Rect(x,y,1,1)
+                poly!(ax4,s,color=cmap2[id],strokecolor=:black,strokewidth=0.5)
+            catch
+                s=Rect(x,y,1,1)
+                poly!(ax4,s,color=:white,strokecolor=:black,strokewidth=0.5)
+            end
+        else
+            id = findfirst(sum_table.chr1.==c1 .&& sum_table.chr2 .==c2)
+            t1 = Point2f[(x, y), (x, y+1), (x+1, y+1)]
+            poly!(ax4,t1,color=cmap[id],strokecolor=:black,strokewidth=0.5)
+            t2 = Point2f[(x, y), (x+1, y), (x+1, y+1)]
+            poly!(ax4,t2,color=cmap2[id],strokecolor=:black,strokewidth=0.5)
+        end
+    end
+end
+tightlimits!(ax4)
+
+Colorbar(panel_d[1,1],colormap=ziss1,limits=(-3,3),vertical=false,label=L"mean $fERC$")
+Colorbar(panel_d[2,2],colormap=:vik,limits=(-3,3),label=L"mean $rfERC$")
+colgap!(panel_d,0)
+rowgap!(panel_d,0)
+
+panel_e = fig2[:,4][2,1] = GridLayout()
+
+ax5 = Axis(panel_e[1,1],
+    xlabel="Chromosome",
+    ylabel="Chromosome",
+    xticksize=0,
+    yticksize=0,
+    xgridvisible=false,
+    ygridvisible=false,
+    xticks=(collect(1:8) .+ 0.5,chr_order),
+    yticks=(collect(1:8) .+ 0.5,chr_order)
+    )
+
+#log-ratio scale here
+norm_ratio_ferc = (log2.(sum_table.ratio_ferc) .+2)./4
+replace!(norm_ratio_ferc,-Inf=>0)
+replace!(norm_ratio_ferc,Inf=>1)
+cmap = cgrad([:blue,:white,:red])[norm_ratio_ferc]
+norm_ratio_rferc = (log2.(sum_table.ratio_rferc) .+2)./4
+replace!(norm_ratio_rferc,-Inf=>0)
+replace!(norm_ratio_rferc,Inf=>1)
+cmap2 = cgrad([:blue,:white,:red])[norm_ratio_rferc]
+for x in 1:8
+    c1 = chr_order[x]
+    for y in 1:8
+        c2 = chr_order[y]
+        if(x<y)
+            try
+                id = findfirst(sum_table.chr1.==c1 .&& sum_table.chr2 .==c2)
+                s=Rect(x,y,1,1)
+                poly!(ax5,s,color=cmap[id],strokecolor=:black,strokewidth=0.5)
+            catch
+                s=Rect(x,y,1,1)
+                poly!(ax5,s,color=:grey60,strokecolor=:black,strokewidth=0.5)
+            end
+        elseif(x>y)
+            try
+                id = findfirst(sum_table.chr2.==c1 .&& sum_table.chr1 .==c2)
+                s=Rect(x,y,1,1)
+                poly!(ax5,s,color=cmap2[id],strokecolor=:black,strokewidth=0.5)
+            catch
+                s=Rect(x,y,1,1)
+                poly!(ax5,s,color=:grey60,strokecolor=:black,strokewidth=0.5)
+            end
+        else
+            id = findfirst(sum_table.chr1.==c1 .&& sum_table.chr2 .==c2)
+            t1 = Point2f[(x, y), (x, y+1), (x+1, y+1)]
+            poly!(ax5,t1,color=cmap[id],strokecolor=:black,strokewidth=0.5)
+            t2 = Point2f[(x, y), (x+1, y), (x+1, y+1)]
+            poly!(ax5,t2,color=cmap2[id],strokecolor=:black,strokewidth=0.5)
+        end
+    end
+end
+tightlimits!(ax5)
+Colorbar(panel_e[1,2],colormap=cgrad([:blue,:white,:red]),limits=(-2,2),label=L"$\frac{O(int)}{E(int)}$",ticks=([-2,-1,0,1,2],["1:4","1:2","1:1","2:1","2:2"]))
+colgap!(panel_e,0)
+
+colsize!(fig2.layout,4,Auto(0.4))
+
+
+Label(fig2.layout[1,1,TopLeft()],"A",
+    fontsize=26,
+    font=:bold,
+    padding=(0,5,5,0),
+    halign=:right)
+
+Label(fig2.layout[1,2,TopLeft()],"B",
+    fontsize=26,
+    font=:bold,
+    padding=(0,5,5,0),
+    halign=:right)
+
+Label(fig2.layout[3,1,TopRight()],"C",
+    fontsize=26,
+    font=:bold,
+    padding=(0,0,0,0),
+    halign=:right)
+
+Label(panel_d[1,1,TopLeft()],"D",
+    fontsize=26,
+    font=:bold,
+    padding=(0,5,5,0),
+    halign=:right)
+
+
+Label(panel_e[1,1,TopLeft()],"E",
+    fontsize=26,
+    font=:bold,
+    padding=(0,5,5,0),
+    halign=:right)
 
 
 save(plot_prefix*"fig2.pdf",fig2)
@@ -665,12 +871,32 @@ save(plot_prefix*"fig2.pdf",fig2)
 As a "model" gene we look at Sxl, which is the sex determiner in *D. melanogaster*. The figures here just summarize the statistics for Sxl compared to the rest of the genome.
 
 ```{julia}
+#data-prep
+sxl_ERC = @view ERC[findall(ERC.i .== "NP_001259303.1" .|| ERC.j .== "NP_001259303.1"),:]
 
-sxl_ERC = subset(ERC,[:i,:j] => (i,j) -> i .== "NP_001259303.1" .|| j .== "NP_001259303.1")
+idx = findall(sxl_ERC.i .== "NP_001259303.1")
+partners = collect(sxl_ERC.i)
+partners[idx] = sxl_ERC.j[idx]
+chrs = collect(sxl_ERC.chr_i)
+chrs[idx] = sxl_ERC.chr_j[idx]
 
-fig3 = Figure()
-ax1 = Axis(fig3[1,1],
-    xlabel="fERC",
+pos1 = collect(sxl_ERC.pos_i_1)
+pos2 = collect(sxl_ERC.pos_i_2)
+pos1[idx] = sxl_ERC.pos_j_1[idx]
+pos2[idx] = sxl_ERC.pos_j_2[idx]
+
+pos = (pos1+pos2)/2
+
+pos_converted = chr_order_pos(pos,chrs,chr_order,chr_lengths)
+
+
+idx = [indexin([x],gene_table.gene)[1] for x in partners]
+
+
+fig3 = Figure(size=(800,600));
+panel_a = fig3[1,1] = GridLayout()
+ax1 = Axis(panel_a[1,1],
+    xlabel=L"fERC",
     ylabel="Normalized Frequency",
     xgridvisible=false,
     ygridvisible=false)
@@ -678,41 +904,30 @@ ax1 = Axis(fig3[1,1],
 density!(ax1,filter(isfinite,ERC.fERC),strokecolor=:blue,color=(:blue,0.5))
 density!(ax1,sxl_ERC.fERC,strokecolor=:red,color=(:red,0.5))
 xlims!(ax1,(-5,15))
-vlines!(ax1,quantile(sxl_ERC.fERC,[0.5]),color=:blue)
-vlines!(ax1,quantile(filter(isfinite,ERC.fERC),[0.5]),color=:red)
+vlines!(ax1,quantile(sxl_ERC.fERC,[0.5]),color=:red)
+vlines!(ax1,quantile(filter(isfinite,ERC.fERC),[0.5]),color=:blue)
 
-idx = findall(sxl_ERC.i .== "NP_001259303.1")
-partners = sxl_ERC.i
-partners[idx] = sxl_ERC.j[idx]
-chrs = sxl_ERC.chr_i
-chrs[idx] = sxl_ERC.chr_j[idx]
 
-pos1 = sxl_ERC.pos_i_1
-pos2 = sxl_ERC.pos_i_2
-pos1[idx] = sxl_ERC.pos_j_1[idx]
-pos2[idx] = sxl_ERC.pos_j_2[idx]
 
-pos = (pos1+pos2)/2
-
-pos_converted = chr_order_pos(pos,chrs,chr_order,chr_lengths)
-mean_fERC = [gene_table.mean_fERC[findfirst(gene_table.gene .== x)] for x in partners]
-sxl_ERC.ratio = sxl_ERC.fERC .- mean_fERC
-
-ax2 = Axis(fig3[1,2],
+panel_b = fig3[1,2] = GridLayout()
+ax2 = Axis(panel_b[1,1],
     xlabel=L"\overline{fERC}",
     ylabel=L"fERC_{Sxl}",
     xgridvisible=false,
     ygridvisible=false)
-sc2 = scatter!(ax2,mean_fERC,sxl_ERC.fERC,color=sxl_ERC.ratio,markersize=3,colormap=:vik)
+sc2 = scatter!(ax2,gene_table.mean_fERC[idx],sxl_ERC.fERC,color=sxl_ERC.rfERC,markersize=3,colormap=:vik,colorrange=[-6,6])
 #Highlight one outlier: RpS23
-annotation!(ax2,mean_fERC[findfirst(sxl_ERC.i .=="NP_001286410.1")],sxl_ERC.fERC[findfirst(sxl_ERC.i .== "NP_001286410.1")],text="RpS23",font=:italic)
+#annotation!(ax2,gene_table.mean_fERC[findfirst(gene_table.gene .=="NP_001286410.1")],sxl_ERC.fERC[findfirst(sxl_ERC.j .== "NP_001286410.1")],text="RpS23",font=:italic)
 lines!(ax2,range(-2,6),range(-2,6),linestyle=:dash,color=:black)
-xlims!(ax2,[-2,5])
-Colorbar(fig3[1,2][1,2],sc2,label=L"fERC_{Sxl}-\overline{fERC}")
+xlims!(ax2,[-1,3.5])
+Colorbar(panel_b[1,2],sc2,label=L"rfERC")
+colgap!(panel_b,0)
 
+
+panel_c = fig3[2,:] = GridLayout()
 ax3 = Axis(fig3[2,:],
     xlabel="Position",
-    ylabel=L"fERC_{Sxl}",
+    ylabel=L"rfERC_{Sxl}",
     yminorgridvisible=false,
     xticks=chr_ticks,
     xticksize=0,
@@ -723,26 +938,43 @@ ax3 = Axis(fig3[2,:],
     xgridcolor=RGBAf(0,0,0,0),
     limits =(0,maximum(chr_lines),nothing,nothing))
 
-sc3 = scatter!(ax3,pos_converted,sxl_ERC.fERC,color=sxl_ERC.ratio,markersize=3,colormap=:vik)
 
+col_vals = collect(sxl_ERC.rfERC)
+col_vals[findall(sxl_ERC.pval_adj .> 0.05 .|| sxl_ERC.null_quant .< 0.95)] .= NaN
+sc3 = scatter!(ax3,pos_converted,sxl_ERC.rfERC,color=col_vals,markersize=3,colormap=:vik,nan_color=RGBAf(0.6,0.6,0.6,0.5),colorrange=[-6,6])
 
-sig_sxl = subset(sig_ERC,[:i,:j] => (i,j) -> i .== "NP_001259303.1" .|| j .== "NP_001259303.1")
+#Annotate max 5 values
+sig_bit = sort(sxl_ERC,:rfERC,rev=true)[1:5,:]
 
-partner_table = gene_table[findall(gene_table.gene .∈ [union(sig_sxl.j,sig_sxl.i)]),:]
-partner_table = partner_table[2:6,:]
+partner_table = gene_table[findall(gene_table.gene .∈ [setdiff(union(sig_bit.j,sig_bit.i),["NP_001259303.1"])]),:]
 disallowmissing!(partner_table,:name)
 positions = chr_order_pos((partner_table.pos_1 .+ partner_table.pos_2) ./ 2,partner_table.chr,chr_order,chr_lengths)
-ylims!(ax3,[-3.5,8])
 
-annotation!(ax3,[0,20,-20,-5,0],[10,15,10,10,10],positions,sig_sxl.fERC,text=partner_table.name,font=:italic)
+idx = [findfirst(occursin.(x,sig_bit.gid)) for x in partner_table.gene]
+annotation!(ax3,positions,sig_bit.rfERC[idx],text=partner_table.name,font=:italic)
+ylims!(ax3,[-3.5,6])
 
-for (label,layout) in zip(["A","B","C"],[fig3[1,1],fig3[1,2],fig3[2,:]])
-    Label(layout[1,1,TopLeft()],label,
+Label(panel_a[1,1,TopLeft()],"A",
         fontsize=26,
         font=:bold,
         padding=(0,5,5,0),
-        halign=:right)
-end
+        halign=:right
+)
+
+Label(panel_b[1,1,TopLeft()],"B",
+        fontsize=26,
+        font=:bold,
+        padding=(0,5,5,0),
+        halign=:right
+)
+
+Label(panel_c[1,1,TopLeft()],"C",
+        fontsize=26,
+        font=:bold,
+        padding=(0,5,5,0),
+        halign=:right
+)
+
 
 save(plot_prefix*"fig3.pdf",fig3)
 ```
@@ -755,7 +987,7 @@ We next detect communities of genes based on co-evolutionary interactions. We us
 require(igraph)
 require(readr)
 
-sig_ERC = read_csv("data/dipterans/D_melanogaster_sig_ints.csv")
+sig_ERC = read_csv("data/dipterans/D_melanogaster/sig_rfERC_ints.csv")
 edges = c(apply(sig_ERC,1,function(x) c(x[1],x[2])))
 graph = make_graph(edges,directed=FALSE)
 
@@ -768,21 +1000,26 @@ comms = cluster_leiden(subgraph,objective_function="modularity",resolution=1,n_i
                 
 comms$membership = match(1:max(comms$membership),order(table(comms$membership),decreasing=TRUE))[comms$membership]
 
-write_tsv(data.frame(name=comms$names,community=comms$membership),file="data/dipterans/D_melanogaster_communities_res2.tsv")
+write_tsv(data.frame(name=comms$names,community=comms$membership),file="data/dipterans/D_melanogaster/communities_rferc.tsv")
 ```
 
 Now, some quick code to analyze the gene trees of each community:
 
 ```{julia}
-comms = CSV.read("data/dipterans/D_melanogaster_communities.tsv",DataFrame)
+comms = CSV.read("data/dipterans/D_melanogaster/communities_rferc.tsv",DataFrame)
 
 ##make Astral consensus trees
-
-## Remove support values so we can read them in
+trees = filter(endswith(".treefile"),readdir(data_dir*focal*"/trees/",join=true))
+for i in 1:5
+    genes = comms.name[findall(comms.community .== i)]
+    subtree = trees[[findfirst(occursin.(x,trees)) for x in genes]]
+    run_astral(subtree,outgroup;name="community_$(i).newick")
+end
 
 ## Read in trees
 spectre = read_tree("data/dipterans/D_melanogaster/trees/astral_consensus.newick")
 comm_trees = [read_tree("data/dipterans/D_melanogaster/trees/comm_$x.newick") for x in 1:5]
+tip_idx = make_spe
 main_table = breakdown_tree(spectre)
 tables = [breakdown_tree(comm_trees[x]) for x in 1:5]
 for x in 1:5
@@ -790,6 +1027,7 @@ for x in 1:5
     main_table = leftjoin(main_table,tables[x],on=:node)
     main_table[:,"scaled_$x"] = main_table[:,"scaled_$x"] ./ main_table.bl
 end
+
 
 CSV.write("data/dipterans/D_melanogaster/trees/rescaled.table",main_table)
 
@@ -819,11 +1057,11 @@ require(clusterProfiler)
 require(enrichplot)
 
 
-gene_table = read_csv("data/dipterans/D_melanogaster_annotated_gene_table.csv")
+gene_table = read_csv("data/dipterans/D_melanogaster/annotated_gene_table.csv")
 #Five major clusters
-big_comms = which(table(comms$community)>50)
+big_comms = which(table(comms$membership)>50)
 cs = lapply(1:length(big_comms),function(x){
-    genes = comms$name[which(comms$community == x)]
+    genes = comms$name[which(comms$membership == x)]
     idx = match(genes,gene_table$gene)
     stable_ids = gene_table$stable_id[idx]
     stable_ids = stable_ids[!is.na(stable_ids)]
@@ -837,15 +1075,15 @@ stable_genes = sapply(genes,function(x) gene_table$stable_id[which(gene_table$ge
 stable_EGs = mapIds(org.Dm.eg.db,keys=stable_genes,column="ENTREZID",keytype="FLYBASE",multiVals="first")           
                       
 gostres = gost(cs,organism="dmelanogaster",custom_bg=names(stable_EGs),ordered_query=FALSE,highlight = TRUE)
-write_csv(gostres$result,file="data/dipterans/D_melanogaster_fullGOProfiler.csv")
+write_csv(gostres$result,file="data/dipterans/D_melanogaster/fullGOProfiler.csv")
 #After inspection of results, we chose some top terms to highlight for export tables, each table saved seperately
 
 highlighted = gostres$result[which(gostres$result$highlighted),]
-write_csv(highlighted,file="data/dipterans/D_melanogaster_highlighted.csv")
+write_csv(highlighted,file="data/dipterans/D_melanogaster/highlightedGOProfiler.csv")
 
 gene_table$community = sapply(gene_table$gene,function(x) comms$membership[which(comms$name==x)][1])
     
-write_csv(gene_table,"data/dipterans/D_melanogaster_annotated_gene_table.csv")
+write_csv(gene_table,"data/dipterans/D_melanogaster/annotated_gene_table.csv")
 
 emmap_cluster = function(gene_list,cats=30) {
     ego = enrichGO(gene=gene_list,universe=as.character(stable_EGs),OrgDb=org.Dm.eg.db,ont="BP",pAdjustMethod="BH",pvalueCutoff=0.05,readable=TRUE)
@@ -855,7 +1093,7 @@ emmap_cluster = function(gene_list,cats=30) {
 
                        
 #Figure SX
-sig_ERC$chr_combo = apply(sig_ERC,1,function(x) paste(sort(c(x[9],x[10])),collapse="-"))
+sig_ERC$chr_combo = apply(sig_ERC,1,function(x) paste(sort(c(x[10],x[11])),collapse="-"))
 obs = table(sig_ERC$chr_combo)
 expo = sapply(names(obs),function(x){
     chrs=strsplit(x,split="-");
@@ -884,7 +1122,7 @@ chr_plot = ggplot(dev_table,aes(x=chr_i,y=chr_j))+geom_tile(aes(fill=ratio))+
             geom_text(aes(label=paste("(",exp,")",sep="")),vjust=1,color="white")+
             labs(x="Chr 1",y="Chr 2",fill="O(Interactions)/E(Interactions)")
 
-ggsave(chr_plot,file="data/dipterans/plots/D_melanogaster_chr_enrichment.pdf",width=12,height=7,dpi=400)
+ggsave(chr_plot,file="data/dipterans/D_melanogaster/plots/chr_enrichment.pdf",width=12,height=7,dpi=400)
 ```
 
 ## Expression analysis

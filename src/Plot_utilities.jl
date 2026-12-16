@@ -45,3 +45,7 @@ function sig2mat(ERC;default=0)
     end
     return(retmat)
 end
+
+#Zissou1, my favorite 
+
+ziss1 = cgrad(["#3B9AB2FF", "#78B7C5FF", "#EBCC2AFF", "#E1AF00FF", "#F21A00FF"])

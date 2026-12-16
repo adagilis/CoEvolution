@@ -1,36 +1,7 @@
-using BioMart
 using CSV
 using DataFrames
-import BioMart: Dataset, Filters, Attributes
 using MultipleTesting: adjust, BenjaminiHochberg
 
-
-"""
-    find_name(gene,dataset) -> BioMart annotations for a sequence.
-"""
-function find_name(gene,dataset)
-    res = BioMart.query(
-        Dataset(dataset),
-        Filters(refseq_peptide=gene),
-        Attributes(
-            "refseq_peptide",
-            "ensembl_gene_id",
-            "external_gene_name",
-            "chromosome_name",
-            "start_position",
-            "end_position",
-            "description"
-        )
-    )
-    rename!(res,:var"RefSeq peptide ID"=>:gene,
-                :var"Gene stable ID"=>:stable_id,
-                :var"Gene name"=>:name,
-                :var"Chromosome/scaffold name"=>:chr,
-                :var"Gene start (bp)"=>:pos_1,
-                :var"Gene end (bp)"=>:pos_2,
-                :var"Gene description"=>:description)
-    return(res)
-end
 
 """
     num_rbh(gene) -> number of taxon in tree for a gene
@@ -44,7 +15,7 @@ end
     Function to read in .gfa files with appropriate column headers. Tested only on v. of .GFA.
 """
 function open_GO(file)
-    table = CSV.read(file,DataFrame,header=false,comment="!")
+    table = CSV.read(file,DataFrame,header=false,comment="!",delim="\t")
     rename!(table,:Column1=>:DB,
     :Column2=>:DB_object_id,
     :Column3=>:DB_object_symbol,
@@ -85,14 +56,13 @@ end
 For a given gene with internal gene_id and set of evolutionary rate correlations (ERC - either full list or only significant), returns a list of GO terms of interactions partners, weighted by their co-evolutionary score. 
 Recommended to havea pre-calculated backround GO expectation (`go_null` function), as well as a table defining the GO terms for each gene (`GO_db`).
 """
-function ERC_GO_extend(gene_id,ERC,gene_table,GO_db,back_GO)
-    back_dict = Dict(back_GO.GO_ID .=> 1:length(back_GO.GO_ID))
-    subERC = filter([:i,:j] => (i,j) -> i==gene_id || j==gene_id,ERC)
+function ERC_GO_extend(gene_id,ERC,gene_table,GO_db)
+    subERC = @view ERC[findall(occursin.(gene_id,ERC.gid)),:]
     partners = setdiff(unique(hcat(subERC.i,subERC.j)),[gene_id])
     idx = indexin(partners,gene_table.gene)
     partners = partners[findall((!isnothing).(idx))]
     idx = idx[findall((!isnothing).(idx))]
-    fbid = gene_table.flybase[idx]
+    fbid = gene_table.stable_id[idx]
     go_table = reduce(vcat,[gene_GO(fbid[x],GO_db;score=subERC.fERC[findfirst(subERC.i .== partners[x] .|| subERC.j .== partners[x])]) for x in 1:length(fbid)])
     go_table = disallowmissing(go_table[completecases(go_table),:])
     if size(go_table) != (0,0)
@@ -119,7 +89,7 @@ Generates a set of GO terms for an ERC network, with weights relative to the ave
 """
 function go_null(GO_table,gene_table)
     uniGO = unique(GO_table.GO_ID)
-    mean_scores = [filter(isfinite,collect(skipmissing(filter(:flybase=> g ->!ismissing(g) && g ∈  GO_table.DB_object_id[GO_table.GO_ID .== GO],gene_table).mean_fERC))) for GO in uniGO]
+    mean_scores = [filter(isfinite,collect(skipmissing(filter(:stable_id=> g ->!ismissing(g) && g ∈  GO_table.DB_object_id[GO_table.GO_ID .== GO],gene_table).mean_fERC))) for GO in uniGO]
     return(DataFrame(:GO_ID=>uniGO,:expected=>mean_scores))
 end
 
@@ -165,3 +135,4 @@ function fetch_name_GO(go_term,go_obo)
     type = replace(ret[2],"namespace: "=>"")
     return((name,type))
 end
+
