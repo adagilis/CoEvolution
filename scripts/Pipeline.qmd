@@ -1018,8 +1018,8 @@ end
 
 ## Read in trees
 spectre = read_tree("data/dipterans/D_melanogaster/trees/astral_consensus.newick")
-comm_trees = [read_tree("data/dipterans/D_melanogaster/trees/comm_$x.newick") for x in 1:5]
-tip_idx = make_spe
+comm_trees = [read_tree("data/dipterans/D_melanogaster/trees/community_$x.newick") for x in 1:5]
+
 main_table = breakdown_tree(spectre)
 tables = [breakdown_tree(comm_trees[x]) for x in 1:5]
 for x in 1:5
@@ -1040,7 +1040,35 @@ And then we plot in R (because ggtree is nice)
 ```{r}
 library(ggtree)
 library(readr)
-species_tree = read.tree("data/dipterans/D_mela")
+species_tree = read.tree("data/dipterans/D_melanogaster/trees/astral_consensus.newick")
+rate_cols = read_csv("data/dipterans/D_melanogaster/trees/rescaled.table")
+get_name = function(x,tree) {
+    if (x > length(tree$tip.label)) {
+        return(paste(sort(extract.clade(tree,x)$tip.label),collapse=","))
+    } else {
+        return(tree$tip.label[x])
+    }
+}
+edges_clades = sapply(species_tree$edge[,2],function(x) get_name(x,species_tree))
+rate_cols$node = species_tree$edge[match(edges_clades,rate_cols$node),2]
+library(reshape2)
+new_df = melt(rate_cols[,2:7],id.vars="node")
+trees = list()
+for(c in unique(new_df$variable)){
+trees = append(trees,ggtree(species_tree,aes(color=value)) %<+% subset(new_df,variable==c) + geom_tiplab(size=2,align=TRUE)+scale_color_viridis_c(na.value="grey60",trans="log10",breaks=c(1/100,1/10,1,10,100),labels=c("1:100","1:10","1:1","10:1","100:1"))+hexpand(0.3)+labs(color="Community/Species\nbranch length"))
+}
+
+top_plot = plot_grid(trees[[1]]+theme(legend.position="none"),
+    trees[[2]]+theme(legend.position="none"),
+    trees[[3]]+theme(legend.position="none"),
+    trees[[4]]+theme(legend.position="none"),
+    trees[[5]],
+    labels=c("Community 1","Community 2","Community 3","Community 4","Community 5"),
+    label_x=0,
+    hjust=-0.1,
+    rel_widths=c(1,1,1,1,2),
+    nrow=1)
+ggsave("data/dipterans/D_melanogaster/plots/community_trees.pdf",top_plot,width=12,height=6,dpi=400)
 ```
 
 ## GO analysis

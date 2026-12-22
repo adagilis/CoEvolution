@@ -13,7 +13,10 @@ end
 Quick utility to read a newick file in as a Phylo object.
 """
 @memoize function read_tree(file)
-    return(open(parsenewick,file))
+    raw = read(file,String)
+    s = replace(raw, r"\)\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?=\s*[:(),;])" => ")")
+    tree = parsenewick(s)
+    return(tree)
 end
 
 """
@@ -213,13 +216,6 @@ function run_constrained_raxml(seq,species_tree;model="LG+G8+F")
     run(pipeline(cmd))
 end
 
-
-
-
-
-
-
-
 #Implementing bit-set operations, a-la ERC 2.0. Much faster so long as <128 taxa. Not sure about just Bitvectors
 
 """
@@ -271,7 +267,10 @@ function to_bittree(tree::RootedTree, species_to_id::Dict{String, Int})
     return BitTree(tree_mask, clades, lengths)
 end
 
-
+"""
+    project_rates!(rates_buffer,tree,mask) 
+    Takes a set of shared tips (mask) and a tree to returns the induced tree
+"""
 function project_rates!(
     rates_buf::Dict{UInt128, Float64},
     tree::BitTree,

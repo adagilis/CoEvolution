@@ -85,6 +85,11 @@ function calculate_ERC(tree1::RootedTree,tree2::RootedTree,species_tree::RootedT
     return((subclade="all",n_edges=length(kept_edges),r = r,fERC = fERC,pval = pval,shared_tips = shared_tips))
 end
 
+
+"""
+    calculate_ERC_bittree()
+    Takes two gene trees and a species tree, as bittrees, and returns the ERC branch length correlation. 
+"""
 function calculate_ERC_bittree(
     tree1::BitTree,
     tree2::BitTree,
