@@ -1161,12 +1161,67 @@ Two problems exist with our current GO analysis when it comes to individual gene
 
 ```{julia}
 include(srcdir("Annotation_functions.jl"))
-gene_table=CSV.read(data_dir*focal*"_annotated_gene_table.csv",DataFrame)
+gene_table=CSV.read(data_dir*focal*"/annotated_gene_table.csv",DataFrame)
 go_cats = open_GO(data_dir*"gene_anno.gaf.gz")
+unigo = unique(go_cats.GO_ID)
+go_desc = DataFrame([fetch_name_GO(go,"data/dipterans/go.obo") for go in unigo])
+base_table = DataFrame(goid=unigo,desc=go_desc[:,1],space=go_desc[:,2])
 
-expected_GO = go_null(go_cats)
-#add descriptions to go terms
-annotate_GO_table!(expected_GO,"data/dipterans/go.obo")
+genes_in_go = Dict(x=>findall(gene_table.stable_id .∈ [go_cats.DB_object_id[findall(go_cats.GO_ID .==x)]]) for x in unigo)
+stable_to_gene = Dict(zip(gene_table.stable_id, gene_table.gene))
+
+go_to_genes = Dict{eltype(go_cats.GO_ID), Vector{eltype(gene_table.gene)}}()
+for sub in groupby(go_cats, :GO_ID)
+    go_id = sub.GO_ID[1]
+    gs = [get(stable_to_gene, sid, missing) for sid in sub.DB_object_id]
+    go_to_genes[go_id] = unique(skipmissing(gs))
+end
+
+erc_gids = ERC.gid
+gid_to_row = Dict{String, Int}()
+sizehint!(gid_to_row, length(erc_gids))
+for (i, g) in pairs(erc_gids)
+    gid_to_row[g] = i
+end
+
+function gene_against_go(gene_id,go_id,ERC)
+    buf = Float64[]
+    buf2 = Float64[]
+    partners = get(go_to_genes, go_id, nothing)
+    sizehint!(buf,length(partners))
+    sizehint!(buf2,length(partners))
+    isnothing(partners) && return (NaN, NaN, NaN)
+    for p in partners
+        p == gene_id && continue
+        row = get(gid_to_row, join(sort([p,gene_id]),"_"), 0)
+        row == 0 || push!(buf, ERC.rfERC[row])
+        row == 0 || push!(buf2,ERC.r[row])
+    end
+    n = length(buf)
+    n < 2 && return (NaN, n == 1 ? buf[1] : NaN,n==1 ? buf2[1] : NaN)
+    test_out = OneSampleTTest(buf)
+    return((pvalue(test_out),test_out.xbar,mean(buf2)))
+end
+
+function go_against_go(go1,go2,ERC)
+    #Find all pairs between sets.
+    g1 = gene_table.gene[get(genes_in_go,go1,missing)]
+    g2 = gene_table.gene[get(genes_in_go,go2,missing)]
+    pairs = Iterators.product(g1,g2)
+    #Remove all interactions within sets.
+
+end
+
+function within_go(go,ERC)
+    genes = get(go_to_genes, go, nothing)
+    length(genes) > 0 && continue
+    pairs = [(genes[i],genes[j]) for i in 1:length(genes), for j in i+1:length(genes)]
+    gids = unique([join(sort(p),"_") for p in pairs])
+    rfERCs = ERC.rfERC[findall(ERC.gid .∈ [gids])]
+    test_out = OneSampleTTest(rfERCs)
+    return((pvalue(test_out),test_out.xbar))
+end
+
 #And now generate per-gene results
 using FLoops, ProgressMeter
 
@@ -1175,13 +1230,13 @@ done = replace.(readdir(data_dir*focal*"/gene_enrichment/"),".csv"=>"")
 todo = setdiff(gene_table.gene,done)
 p=Progress(length(todo),desc="gene reports")
 @floop ThreadedEx() for g in todo
-    res = ERC_GO_extend(g,ERC,gene_table,go_cats,expected_GO)
-    if length(collect(skipmissing(res.pval))) > 0
-        res = subset(res,:pval_BH => p-> p .< 0.05)
-        res.diff = res.obs_fERC .- res.exp_fERC
-        sort!(res,:diff) 
-        CSV.write("data/dipterans/D_melanogaster/gene_enrichment/"*g*".csv",res)
-    end
+    res = DataFrame([gene_against_go(g,go_id,ERC) for go_id in unigo])
+    out_table = DataFrame(goid=unigo,mean_r=res[:,3],mean_rferc=res[:,2],pval=res[:,1],desc=go_desc[:,1],type=go_desc[:,2])
+    out_table = out_table[findall(isfinite.(out_table.pval)),:]
+    length(out_table.pval) == 0  && continue
+    out_table.pval = adjust(out_table.pval,BenjaminiHochberg())
+    sort!(out_table,:pval)
+    CSV.write(data_dir*focal*"/gene_enrichment/"*g*".csv",out_table)
     next!(p)
 end
 ```
