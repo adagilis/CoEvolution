@@ -1,8 +1,8 @@
-using Pkg;Pkg.activate("Dashboard")
+using DrWatson
 using Bonito, Observables
 using WGLMakie, JLD2, DataFrames, StatsBase, Statistics, CSV, Arrow, Mmap
 import WGLMakie as W
-include("src/Plot_utilities.jl")
+
 
 # ==========================================
 # 0. Data structure prep for fast browsing.
@@ -29,8 +29,8 @@ const CHR_ORDER = ["2L","2R","3L","3R","4","X","Y","MT"]
 const CHR_LENGTHS = [23312347,25254477,28012551,32067996,1271129,23107330,3666928,19517]
 const CHR_TO_ID = Dict(c => UInt8(i) for (i, c) in enumerate(CHR_ORDER))
 
-const ARROW_PATH = joinpath(@__DIR__, "data","dipterans","D_melanogaster","ERC_annotated.arrow")
-const CSR_DIR    = joinpath(@__DIR__, "data","dipterans","D_melanogaster","csr")
+const ARROW_PATH = joinpath(@__DIR__,"..", "data","dipterans","D_melanogaster","ERC_annotated.arrow")
+const CSR_DIR    = joinpath(@__DIR__,"..", "data","dipterans","D_melanogaster","csr")
 
 function safe_float64(x, default::Float64=NaN64)::Float64
     ismissing(x) && return default
@@ -477,6 +477,30 @@ function get_plot_data(gene::AbstractString)
     end
 end
 
+const TREE_DIR = joinpath(@__DIR__, "..","data", "dipterans", "D_melanogaster", "trees")
+const TREE_CACHE = ThreadSafeLRU{String, NamedTuple}(512)
+
+function find_tree_file(gene::AbstractString)
+    g = String(gene)
+    exts = (".nwk", ".newick", ".nhx", ".tre", ".tree", ".treefile")
+    for ext in exts
+        p = joinpath(TREE_DIR, g * ext)
+        isfile(p) && return (path=p, ext=ext)
+    end
+    return nothing
+end
+
+function get_tree_data(gene::AbstractString)
+    g = String(gene)
+    return get_or_compute!(TREE_CACHE, g) do
+        found = find_tree_file(g)
+        found === nothing && return nothing
+        content = found.ext in (".svg", ".png") ? nothing : read(found.path, String)
+        return (path=found.path, ext=found.ext, content=content)
+    end
+end
+
+
 # ==================================
 # 3. Views & Plotting
 # ==================================
@@ -645,46 +669,27 @@ function stats_view(gene)
     return DOM.div(DOM.h3("Summary Statistics"), DOM.ul(items...))
 end
 
-function interactions_view(gene; max_rows::Int=500, allowed_limits=(100, 250, 500, 1000, 5000))
+using Bonito: Dropdown
+
+function interactions_view(gene, session=nothing; max_rows::Int=500)
     interactions = get_interactions(gene)
     nrow(interactions) == 0 && return DOM.div(DOM.h3("No interaction data"))
+
+    partner_query = Observable{String}("")
+    sig_only = Observable{Bool}(false)
 
     render_rows = function (df::DataFrame)
         [
             DOM.tr(
-                DOM.td(x.j, style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(x.PartnerName, style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.r), style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.fERC), style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.pval), style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.rfERC), style="padding: 8px; border: 1px solid #ddd;"),
-                DOM.td(string(x.rpval_adj), style="padding: 8px; border: 1px solid #ddd;")
+                DOM.td(string(x.j), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(coalesce(string(x.PartnerName), ""), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(sig5(x.r), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(sig5(x.fERC), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(sig5(x.pval), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(sig5(x.rfERC), style="padding: 8px; border: 1px solid #ddd;"),
+                DOM.td(sig5(x.rpval_adj), style="padding: 8px; border: 1px solid #ddd;")
             ) for x in eachrow(df)
         ]
-    end
-
-    partner_query = Observable("")
-    sig_only = Observable(false)
-    row_limit = Observable(max_rows) # -1 means "All"
-
-    filtered_df = map(partner_query, sig_only) do q_raw, only_sig
-        q = lowercase(strip(q_raw))
-        df = interactions
-
-        if only_sig
-            df = df[df.rpval_adj .< 0.05, :]
-        end
-
-        if !isempty(q)
-            mask = [
-                occursin(q, lowercase(string(df.j[k]))) ||
-                occursin(q, lowercase(string(df.PartnerName[k])))
-                for k in 1:nrow(df)
-            ]
-            df = df[mask, :]
-        end
-
-        return df
     end
 
     header = DOM.tr(
@@ -697,49 +702,89 @@ function interactions_view(gene; max_rows::Int=500, allowed_limits=(100, 250, 50
         make_sortable_th("p-val (residual)", style="position: sticky; top: 0; z-index: 1; background: #f2f2f2;")
     )
 
+    build_table_content = function (q_raw::AbstractString, only_sig::Bool)
+        q = lowercase(strip(q_raw))
+        df = interactions
+        if only_sig
+            df = df[df.rpval_adj .< 0.05, :]
+        end
+        if !isempty(q)
+            mask = [
+                occursin(q, lowercase(string(df.j[k]))) ||
+                occursin(q, lowercase(string(df.PartnerName[k])))
+                for k in 1:nrow(df)
+            ]
+            df = df[mask, :]
+        end
+
+        total_matched = nrow(df)
+        shown = (max_rows > 0 && total_matched > max_rows) ? df[1:max_rows, :] : df
+
+        status_text = if total_matched == 0
+            "No matching partner genes found."
+        elseif max_rows > 0 && total_matched > max_rows
+            "Showing top $(max_rows) of $(total_matched) matching interactions (sorted by fERC)."
+        else
+            "Showing all $(total_matched) matching interactions."
+        end
+
+        return DOM.div(
+            DOM.p(status_text, style="color:#666; font-size:13px; margin: 0 0 8px 0;"),
+            DOM.div(
+                DOM.table(
+                    DOM.thead(header),
+                    DOM.tbody(render_rows(shown)...),
+                    style="width: 100%; border-collapse: collapse; text-align: left;"
+                ),
+                style="overflow-y:auto; height:300px;"
+            )
+        )
+    end
+
+    table_container = Observable{Any}(build_table_content("", false))
+
+    recompute! = function ()
+        table_container[] = build_table_content(partner_query[], sig_only[])
+    end
+
+    if session !== nothing
+        on(session, partner_query) do _; recompute!(); end
+        on(session, sig_only) do _; recompute!(); end
+    else
+        on(partner_query) do _; recompute!(); end
+        on(sig_only) do _; recompute!(); end
+    end
+
     search_input = DOM.input(
         type = "text",
         placeholder = "Search partner ID or symbol across all $(nrow(interactions)) interactions...",
-        oninput = js"""function(event) {
-            $(partner_query).notify(event.target.value);
+        oninput = js"""(event) => {
+            const obs = $(partner_query);
+            obs.value = event.target.value;
+            obs.notify(obs.value);
         }""",
         style = "flex: 1; min-width: 260px; padding: 8px 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 14px;"
     )
 
     clear_btn = DOM.button(
         "Clear",
-        onclick = js"""function(event) {
+        onclick = js"""(event) => {
             const box = event.target.closest('.interactions-controls').querySelector('input[type="text"]');
             if (box) box.value = '';
-            $(partner_query).notify('');
+            const obs = $(partner_query);
+            obs.value = '';
+            obs.notify('');
         }""",
         style = "padding: 8px 12px; border: 1px solid #ccc; border-radius: 4px; background: #f8f9fa; cursor: pointer;"
-    )
-
-    limit_options = [
-        DOM.option(string(lim), value=string(lim), selected=(lim == max_rows))
-        for lim in allowed_limits
-    ]
-    push!(limit_options, DOM.option("All", value="-1", selected=(max_rows < 0)))
-
-    limit_select = DOM.label(
-        "Show rows: ",
-        DOM.select(
-            limit_options...,
-            onchange = js"""function(event) {
-                const val = parseInt(event.target.value, 10);
-                $(row_limit).notify(Number.isNaN(val) ? 500 : val);
-            }""",
-            style = "padding: 7px 10px; border: 1px solid #ccc; border-radius: 4px; background: #fff; font-size: 14px; cursor: pointer;"
-        ),
-        style = "display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 500;"
     )
 
     filter_toggle = DOM.label(
         DOM.input(
             type = "checkbox",
-            onchange = js"""function(event) {
-                $(sig_only).notify(event.target.checked);
+            onchange = js"""(event) => {
+                const obs = $(sig_only);
+                obs.value = event.target.checked;
+                obs.notify(obs.value);
             }""",
             style = "margin-right: 8px; cursor: pointer;"
         ),
@@ -748,45 +793,12 @@ function interactions_view(gene; max_rows::Int=500, allowed_limits=(100, 250, 50
     )
 
     controls = DOM.div(
-        search_input,
-        clear_btn,
-        limit_select,
-        filter_toggle,
+        search_input, clear_btn, filter_toggle,
         class = "interactions-controls",
         style = "display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 12px;"
     )
 
-    table_body_and_status = map(filtered_df, row_limit) do df, lim
-        total_matched = nrow(df)
-        shown = (lim > 0 && total_matched > lim) ? df[1:lim, :] : df
-
-        status_text = if total_matched == 0
-            "No matching partner genes found."
-        elseif lim > 0 && total_matched > lim
-            "Showing top $(lim) of $(total_matched) matching interactions (sorted by fERC)."
-        else
-            "Showing all $(total_matched) matching interactions."
-        end
-
-        status_el = DOM.p(status_text, style="color:#666; font-size:13px; margin: 0 0 8px 0;")
-        table_el = DOM.table(
-            DOM.thead(header),
-            DOM.tbody(render_rows(shown)...),
-            style="width: 100%; border-collapse: collapse; text-align: left;"
-        )
-
-        return DOM.div(
-            status_el,
-            DOM.div(table_el, style="overflow-y:auto; height:300px;")
-        )
-    end
-
-    return DOM.div(
-        DOM.h3("Interactions"),
-        controls,
-        table_body_and_status,
-        class = "interactions-container"
-    )
+    return DOM.div(DOM.h3("Interactions"), controls, table_container, class="interactions-container")
 end
 
 function figure_view(gene, session_gen::Base.RefValue{Int}=Ref(0))
@@ -833,107 +845,63 @@ function figure_view(gene, session_gen::Base.RefValue{Int}=Ref(0))
     return DOM.div(plot_container)
 end
 
-# ====================================
-# 4. The actual dashboard
-# ====================================
 
-dashboard = App() do session
-    search_query = Observable("")
-    selected_gene = Observable("NP_001259303.1")
-    active_tab = Observable("Overview")
-    session_gen = Ref(0)
-
-    search_box = DOM.input(
-        id = "gene-search",
-        value = search_query,
-        type = "text",
-        placeholder = "Search by gene symbol, ID, or alias (e.g., p53)...",
-        oninput = js"function(event) { $(search_query).notify(event.target.value); }",
-        style = "width: 100%; padding: 12px; font-size: 16px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box;"
-    )
-
-    search_results = map(search_query) do query
-        q = lowercase(strip(query))
-        if length(q) < 2
-            return DOM.div("Type at least 2 characters to search...", style="color: #888; padding: 10px;")
-        end
-
-        matches = [rec for rec in GENE_SEARCH_INDEX if occursin(q, rec.haystack)]
-        if isempty(matches)
-            return DOM.div("No matching genes found.", style="color: #d9534f; padding: 10px;")
-        end
-
-        top_matches = first(matches, 10)
-        items = map(top_matches) do rec
-            DOM.div(
-                DOM.div(DOM.strong(rec.symbol), " (", rec.id, ")"),
-                DOM.div("Aliases: ", rec.alias_str, style="font-size: 12px; color: #666;"),
-                style = "padding: 10px; border-bottom: 1px solid #eee; cursor: pointer; background: #fff; transition: background 0.2s;",
-                onclick = js"""function(event) {
-                    $(selected_gene).notify($(rec.id));
-                    $(active_tab).notify('Overview');
-                    $(search_query).notify('');
-                    const input = document.getElementById('gene-search');
-                    if (input) input.value = '';
-                }"""
-            )
-        end
-
+function tree_view(gene, session=nothing)
+    info = get_tree_data(gene)
+    if info === nothing
         return DOM.div(
-            items...,
-            style="border: 1px solid #ccc; border-top: none; border-radius: 0 0 4px 4px; max-height: 400px; overflow-y: auto; box-shadow: 0 4px 6px rgba(0,0,0,0.1);"
+            DOM.h3("Gene Tree"),
+            DOM.p("No gene tree file found for ", DOM.strong(string(gene)), " in ", DOM.code(TREE_DIR), ".",
+                  style="color:#666;")
         )
     end
 
-    header_view = map(selected_gene) do gene
-        ridx = lookup_gene_row(gene)
-        label = ridx > 0 ? coalesce(string(gene_table.name[ridx]), string(gene)) : string(gene)
-        DOM.h2(
-            "Currently Viewing: $label ($gene)",
-            style="color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 10px;"
+    # Pre-rendered image fallback
+    if info.ext == ".svg" || info.ext == ".png"
+        return DOM.div(
+            DOM.h3("Gene Tree"),
+            DOM.p("Source: ", DOM.code(basename(info.path)), style="color:#666; font-size:13px;"),
+            DOM.img(src=info.path, style="max-width:100%; height:auto; border:1px solid #ddd; border-radius:4px;")
         )
     end
 
-    dynamic_view = map(active_tab, selected_gene) do tab, gene
-        if tab == "Overview"
-            return stats_view(gene)
-        elseif tab == "Plot"
-            return DOM.div(
-                DOM.h3("Plot View"),
-                DOM.p("This is an interactive figure. Hover over points to identify genes.", style="color: #555;"),
-                figure_view(gene, session_gen)
-            )
-        elseif tab == "Interactions"
-            return interactions_view(gene)
-        elseif tab == "GO"
-            return go_view(gene)
-        else
-            return stats_view(gene)
+    # Attempt interactive WGLMakie plot if Phylo.jl + plot recipe are available
+    plot_block = if isdefined(Main, :Phylo) && applicable(plot, Main.Phylo.parsenewick(info.content))
+        try
+            tr = Main.Phylo.parsenewick(info.content)
+            fig = W.Figure(size=(900, 520))
+            ax = W.Axis(fig[1, 1], title="Gene Tree: $(gene)")
+            W.plot!(ax, tr)
+            hidedecorations!(ax)
+            hidespines!(ax)
+            DOM.div(fig)
+        catch e
+            @warn "Phylo/Makie tree render failed for $gene; falling back to Newick view" exception=e
+            nothing
         end
+    else
+        nothing
     end
 
-    tab_bar = DOM.div(
-        DOM.button("Overview", onclick=js"function(event) { $(active_tab).notify('Overview'); }"),
-        DOM.button("Plot", onclick=js"function(event) { $(active_tab).notify('Plot'); }"),
-        DOM.button("Interactions", onclick=js"function(event) { $(active_tab).notify('Interactions'); }"),
-        DOM.button("GO", onclick=js"function(event) { $(active_tab).notify('GO'); }"),
-        style="display: flex; gap: 10px; margin-bottom: 20px;"
+    newick_box = DOM.details(
+        DOM.summary("Newick / Tree File (", basename(info.path), ")",
+                     style="cursor:pointer; font-weight:500; margin-top:12px;"),
+        DOM.pre(
+            info.content,
+            style="background:#f8f9fa; border:1px solid #ddd; border-radius:4px; padding:12px; max-height:320px; overflow:auto; font-size:12px;"
+        ),
+        open = (plot_block === nothing)
     )
 
     return DOM.div(
-        style = "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px;",
-        DOM.h1("Co-evolutionary Analytics Dashboard"),
-        DOM.p("Search across 12,000+ genes by symbol or Ensembl ID."),
-        DOM.div(
-            search_box,
-            search_results,
-            style="position: relative; margin-bottom: 40px; max-width: 600px; z-index: 100;"
-        ),
-        header_view,
-        tab_bar,
-        dynamic_view
+        DOM.h3("Gene Tree"),
+        DOM.p("Source: ", DOM.code(basename(info.path)), style="color:#666; font-size:13px;"),
+        plot_block === nothing ? DOM.span() : plot_block,
+        newick_box
     )
 end
 
-server = Bonito.Server(dashboard, "0.0.0.0", 8080)
+# ====================================
+# 4. The actual dashboard
+# ====================================
 
